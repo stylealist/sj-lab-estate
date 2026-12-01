@@ -435,6 +435,45 @@ public class MemberService {
      * <p><b>담는 순간의 "가장 최근 계약일" 을 기준점으로 함께 적는다.</b> 0 으로 두면 담자마자
      * 과거 거래 전부가 "새 거래 N건" 으로 뜬다.
      */
+    /**
+     * <b>메모 · 임장 기록 · 목표가를 남기면 그 단지를 관심에 함께 담는다</b>(2026-12-01 사용자
+     * 결정). 종전에는 관심에 담지 않고도 메모를 남길 수 있어 "메모만 남긴 단지" 라는 따로
+     * 관리해야 하는 상태가 생겼다 — 마이페이지에 그 탭이 따로 있고, 지도 표시도 관심과
+     * 메모를 따로 들고 다녔다.
+     *
+     * <p><b>막지 않고 담는 쪽을 골랐다.</b> "먼저 별부터 누르세요" 로 막으면 걸음만 하나 늘고
+     * 얻는 것이 없다. 무언가를 적는다는 것은 이미 그 단지에 관심이 있다는 뜻이다.
+     *
+     * <p><b>서비스에 둔다</b> — 화면(단지 상세·마이페이지·지도)이 저마다 담기를 먼저 부르게
+     * 하면 한 곳만 빠뜨려도 규칙이 깨진다.
+     *
+     * <p>이름·지역은 <b>단지 표에서 채운다</b>. 부르는 쪽이 늘 아는 값이 아니고(메모 저장은
+     * 단지 키만 받는다), 목록 질의가 이미 같은 방식으로 이름을 빌려 온다.
+     *
+     * <p><b>상한에 걸리면 조용히 넘어간다.</b> 관심이 200개 찼다고 메모 저장이 실패하면
+     * 곤란하다 — 하려던 일(적기)이 먼저다.
+     *
+     * @return 이번에 새로 담았으면 true
+     */
+    private boolean ensureFavorite(String username, String propertyType, String aptSeq) {
+        Integer exists = jdbc().queryForObject(
+                "select count(*) from member.estate_favorite where username = ? and apt_seq = ?",
+                Integer.class, username, aptSeq);
+        if (exists != null && exists > 0) {
+            return false;
+        }
+        if (countFavorites(username) >= FAVORITE_MAX) {
+            return false;
+        }
+        String sggCd = sggCdOf(aptSeq);
+        List<Map<String, Object>> rows = jdbc().queryForList(
+                "select apt_nm, umd_nm from estate.apt_complex where apt_seq = ?", aptSeq);
+        String aptNm = rows.isEmpty() ? null : (String) rows.get(0).get("apt_nm");
+        String umdNm = rows.isEmpty() ? null : (String) rows.get(0).get("umd_nm");
+        addFavorite(username, propertyType == null ? "apt" : propertyType, aptSeq, umdNm, aptNm);
+        return true;
+    }
+
     public Map<String, Object> addFavorite(
             String username, String propertyType, String aptSeq, String umdNm, String aptNm) {
         String sggCd = sggCdOf(aptSeq);
@@ -528,8 +567,9 @@ public class MemberService {
      * 과거에 그 값에 닿은 적이 있는 단지는 정하자마자 "도달" 로 떠서 알림이 뜻을 잃는다.
      * 담을 때 {@code seen_deal_ymd} 를 적는 것과 같은 이유다.
      *
-     * <p>관심 단지가 아니면 거절한다 — 목표가는 관심 단지의 속성이라 담지 않은 단지에는
-     * 붙일 곳이 없다(화면도 담은 뒤에만 단추를 보여 준다).
+     * <p><b>관심 단지가 아니면 먼저 담는다</b>(2026-12-01). 목표가는 관심 단지 행에 붙는
+     * 속성이라 담을 곳이 필요한데, 종전처럼 거절하면 걸음만 하나 늘었다. 지울 때는 담지
+     * 않는다 — 끄려는 동작이 담기로 이어지면 이상하다(그때는 종전대로 거절한다).
      *
      * @param amount 목표 금액(만원). null·0 이하면 지운다
      * @param kind   {@code trade}(매매가) | {@code jeonse}(전세 보증금). 비우면 매매
@@ -567,6 +607,12 @@ public class MemberService {
         if (pyeong != null && pyeong <= 0) {
             throw new EstateController.BadRequestException("INVALID_PYEONG", "평형이 올바르지 않습니다.");
         }
+        /*
+          **담지 않은 단지면 먼저 담는다**(2026-12-01 사용자 결정). 종전에는 "먼저 관심 단지로
+          담으세요" 로 거절했는데, 금액을 적는다는 것은 이미 그 단지를 지켜보겠다는 뜻이다.
+          지우는 쪽(금액 없음)은 담지 않는다 — 끄려는 동작이 담기로 이어지면 이상하다.
+        */
+        ensureFavorite(username, "apt", aptSeq);
 
         /*
           기준점은 **매매·전월세 중 더 최근인 계약일**이다. 전세 목표라고 전월세만 보면,
@@ -702,7 +748,7 @@ public class MemberService {
     private void requireFavoriteChanged(int changed) {
         if (changed == 0) {
             throw new EstateController.BadRequestException(
-                    "NOT_FAVORITE", "먼저 관심 단지로 담은 뒤에 목표가를 정할 수 있습니다.");
+                    "NOT_FAVORITE", "관심 단지가 아니라 끌 목표가가 없습니다.");
         }
     }
 
@@ -778,7 +824,9 @@ public class MemberService {
                         + " on conflict (username, apt_seq)"
                         + " do update set note = excluded.note, update_at = now()",
                 username, aptSeq, propertyType, trimmed);
-        return Map.of("apt_seq", aptSeq, "note", trimmed);
+        // 적었다는 것은 이미 관심이 있다는 뜻이다 — 담아 두면 "메모만 남긴 단지" 가 생기지 않는다
+        boolean kept = ensureFavorite(username, propertyType, aptSeq);
+        return Map.of("apt_seq", aptSeq, "note", trimmed, "favorite_added", kept);
     }
 
     public Map<String, Object> getNote(String username, String aptSeq) {
@@ -875,7 +923,10 @@ public class MemberService {
                 scores.get("score_traffic"), scores.get("score_school"),
                 scores.get("score_quiet"), scores.get("score_manage"),
                 visitDate, StringUtils.hasText(remark) ? remark : null);
-        return getReview(username, aptSeq);
+        boolean kept = ensureFavorite(username, propertyType, aptSeq);
+        Map<String, Object> saved = getReview(username, aptSeq);
+        saved.put("favorite_added", kept);
+        return saved;
     }
 
     /**
@@ -1079,7 +1130,9 @@ public class MemberService {
                         + " (username, apt_seq, kind, file_name, mime_type, file_size, content)"
                         + " values (?, ?, ?, ?, ?, ?, ?) returning file_id",
                 Long.class, username, aptSeq, kind, safeName, mime, bytes.length, bytes);
+        boolean kept = ensureFavorite(username, "apt", aptSeq);
         Map<String, Object> result = new LinkedHashMap<>();
+        result.put("favorite_added", kept);
         result.put("file_id", fileId);
         result.put("kind", kind);
         result.put("file_name", safeName);
