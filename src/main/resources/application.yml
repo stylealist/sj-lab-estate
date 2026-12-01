@@ -13,6 +13,13 @@ server:
 spring:
   application:
     name: sj-lab-estate
+  servlet:
+    multipart:
+      # 임장 기록의 사진·동영상(2026-12-01). **서비스의 상한(사진 10MB · 동영상 30MB)보다
+      # 조금 크게** 둔다 — 여기서 먼저 걸리면 톰캣이 우리 메시지 대신 제 오류를 돌려줘
+      # 화면이 "무엇이 문제인지" 를 알릴 수 없다. 바꿀 때는 서비스 상한과 **함께** 고칠 것.
+      max-file-size: ${ESTATE_UPLOAD_MAX_FILE_SIZE:32MB}
+      max-request-size: ${ESTATE_UPLOAD_MAX_REQUEST_SIZE:34MB}
 
 estate:
   datasource:

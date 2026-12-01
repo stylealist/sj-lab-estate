@@ -308,6 +308,33 @@ name, info, lon, lat}]}`.
 | `POST /member/favorites/{aptSeq}/seen` | "새 거래" 표시 지우기(그 단지를 열어 봤다는 뜻) |
 | `GET`·`DELETE /member/recent`, `POST /member/recent/{aptSeq}` | 최근 본 단지 |
 | `GET /member/notes`, `GET`·`PUT`·`DELETE /member/notes/{aptSeq}` | 메모 |
+| `GET /member/reviews`, `GET`·`PUT`·`DELETE /member/reviews/{aptSeq}` | 임장 체크리스트(점수·방문일·한 줄평) |
+| `POST`·`GET /member/reviews/{aptSeq}/files`, `GET`·`DELETE .../files/{fileId}` | 임장 사진·동영상 |
+
+- **임장 체크리스트는 "비교" 를 위해 있습니다**(2026-12-01, `member.estate_review`). 메모는 자유
+  글이라 단지끼리 견줄 수 없어, 교통·학군·소음·관리를 1~5 로 매깁니다.
+  - **항목을 컬럼으로 둡니다**(JSON 한 칸이 아니라). 정렬·평균·견주기가 안 되면 이 표의 존재
+    이유가 없어집니다. **항목을 늘리면 `reviewTableReady()` 가 세는 컬럼 개수도 함께 고칠 것** —
+    일부만 있는 상태로 질의하면 목록 전체가 오류가 됩니다(목표가 컬럼에서 겪은 규칙).
+  - **안 매긴 항목은 `null` 입니다(0 아님).** 0 이면 "최악" 과 "안 봤음" 이 같은 값이 되어 평균이
+    깎입니다. 화면이 보내는 `0` 은 "지움" 으로 받아 `null` 로 저장합니다.
+  - **평균은 DB 가 냅니다**(`reviewColumns()`). 단지 상세와 비교 창이 같은 식을 따로 쓰면
+    언젠가 어긋납니다.
+  - **전부 비우면 행을 지웁니다**(메모와 같은 규칙). DB CHECK 도 빈 행을 막습니다.
+  - `GET /member/me` 의 `review_count` 는 **표가 없으면 0** 입니다 — 여기서 오류를 내면 내 정보
+    화면 전체가 안 열립니다.
+- **임장 사진·동영상은 표가 하나 더입니다**(2026-12-01, `member.estate_review_file`). 점수만 쓰는
+  상태도 정상이라 `review_file_ready` 로 **따로** 알립니다.
+  - **상한은 두 겹입니다** — 서비스(사진 10MB · 동영상 30MB · 단지당 10장/2개)와
+    `application.yml` 의 `spring.servlet.multipart.*`(32MB). **톰캣 쪽을 더 작게 두지 마세요** —
+    우리 메시지 대신 톰캣 오류가 나가 화면이 이유를 알릴 수 없습니다. 바꿀 때는 **함께** 고칩니다.
+  - **확장자·Content-Type 을 믿지 않습니다.** 파일 앞부분(시그니처)으로 JPG·PNG·WebP /
+    MP4·WebM 을 가립니다 — 둘 다 보내는 쪽이 정하는 값이라 이름만 바꾼 파일이 그대로 들어옵니다.
+  - **내려줄 때 `username` 까지 조건에 넣습니다.** 번호만으로 내려주면 번호를 바꿔 가며 남의
+    사진을 받아 갈 수 있습니다. 응답은 `Cache-Control: no-store` 입니다 — 개인 기록이라 공용
+    프록시에 남으면 안 됩니다(내업 사진은 공용 데이터라 캐시하지만 여기는 다릅니다).
+  - **점수를 다 비워도 첨부가 있으면 행을 남깁니다.** 별을 모두 끄면 기록이 사라지는데 그때
+    사진까지 없어지면 안 됩니다. 기록을 "지우기" 할 때만 첨부도 함께 지웁니다(소프트 삭제).
 
 - **누구인지는 토큰으로만 정합니다.** 본문·쿼리의 계정 이름을 믿으면 남의 즐겨찾기를 아무나 읽고
   고칠 수 있습니다. 확인은 `sj-lab-authserver` 의 `GET /auth/me` 에 위임하고(`AuthClient`),

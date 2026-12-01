@@ -55,6 +55,14 @@ public class MemberService {
     private volatile boolean noticeReady = false;
     private volatile long noticeProbedAt = 0L;
 
+    /** 임장 체크리스트 표. 표가 하나 더 느는 기능이라 역시 따로 확인한다. */
+    private volatile boolean reviewReady = false;
+    private volatile long reviewProbedAt = 0L;
+
+    /** 임장 사진·동영상 표. 점수 표와 또 따로다(스크립트가 다르고, 점수만 쓰는 것도 정상이다). */
+    private volatile boolean reviewFileReady = false;
+    private volatile long reviewFileProbedAt = 0L;
+
     /**
      * <b>@Qualifier 를 빼지 말 것.</b> Spring Boot 는 DataSource 가 하나로 보이면
      * (실거래 쪽이 @Primary 다) 그 위에 {@code jdbcTemplate} 빈을 자동으로 하나 더 만든다.
@@ -92,6 +100,14 @@ public class MemberService {
           단추를 숨기고 나머지는 그대로 쓴다 — 눌러도 저장되지 않는 단추를 두지 않는다.
         */
         result.put("target_ready", ready && targetColumnsReady());
+        /*
+          임장 체크리스트는 **표가 하나 더 있는 기능**이라 따로 알린다
+          (`db/estate/estate_member_review.sql`, 2026-12-01). 표가 없으면 화면이 그 영역만
+          숨기고 관심 단지·메모·목표가는 그대로 쓴다.
+        */
+        result.put("review_ready", ready && reviewTableReady());
+        // 사진·동영상은 표가 또 하나다 — 점수만 쓰는 상태도 정상이라 따로 알린다
+        result.put("review_file_ready", ready && reviewFileTableReady());
         return result;
     }
 
@@ -170,6 +186,90 @@ public class MemberService {
             targetReady = false;
         }
         return targetReady;
+    }
+
+    /**
+     * 임장 체크리스트 표가 있는지. 표 확인과 <b>같은 규칙</b>이다 — 한 번 있다고 확인하면
+     * 뒤집지 않고, 없으면 60초마다 다시 묻는다(스크립트를 실행하면 재기동 없이 켜진다).
+     */
+    private boolean reviewTableReady() {
+        if (reviewReady) {
+            return true;
+        }
+        if (!tablesReady()) {
+            return false;
+        }
+        if (System.currentTimeMillis() - reviewProbedAt < PROBE_TTL_MS) {
+            return false;
+        }
+        reviewProbedAt = System.currentTimeMillis();
+        JdbcTemplate jdbcTemplate = jdbcProvider.getIfAvailable();
+        if (jdbcTemplate == null) {
+            return false;
+        }
+        try {
+            /*
+              표 하나가 아니라 **컬럼까지 센다**(6개). 항목을 더하면서 컬럼만 빠진 상태로
+              질의를 보내면 목록 전체가 오류가 되어 임장 기록이 통째로 안 보인다 —
+              목표가 컬럼에서 겪은 것과 같은 규칙이다. 항목을 늘리면 이 숫자도 고칠 것.
+            */
+            Integer found = jdbcTemplate.queryForObject(
+                    "select count(*) from information_schema.columns"
+                            + " where table_schema = 'member' and table_name = 'estate_review'"
+                            + "   and column_name in ('score_traffic', 'score_school', 'score_quiet',"
+                            + "                       'score_manage', 'visit_date', 'remark')",
+                    Integer.class);
+            reviewReady = found != null && found == 6;
+        } catch (RuntimeException e) {
+            log.info("임장 체크리스트 표 확인 실패: {}", e.getClass().getSimpleName());
+            reviewReady = false;
+        }
+        return reviewReady;
+    }
+
+    /** 임장 사진·동영상 표가 있는지. 점수 표와 같은 규칙으로 확인한다. */
+    private boolean reviewFileTableReady() {
+        if (reviewFileReady) {
+            return true;
+        }
+        if (!tablesReady()) {
+            return false;
+        }
+        if (System.currentTimeMillis() - reviewFileProbedAt < PROBE_TTL_MS) {
+            return false;
+        }
+        reviewFileProbedAt = System.currentTimeMillis();
+        JdbcTemplate jdbcTemplate = jdbcProvider.getIfAvailable();
+        if (jdbcTemplate == null) {
+            return false;
+        }
+        try {
+            Integer found = jdbcTemplate.queryForObject(
+                    "select count(*) from information_schema.tables"
+                            + " where table_schema = 'member' and table_name = 'estate_review_file'",
+                    Integer.class);
+            reviewFileReady = found != null && found == 1;
+        } catch (RuntimeException e) {
+            log.info("임장 첨부 표 확인 실패: {}", e.getClass().getSimpleName());
+            reviewFileReady = false;
+        }
+        return reviewFileReady;
+    }
+
+    private void requireReviewFile() {
+        if (!reviewFileTableReady()) {
+            throw new EstateController.NotReadyException(
+                    "NO_REVIEW_FILE_TABLE",
+                    "임장 사진·동영상이 아직 준비되지 않았습니다(표를 만들어야 합니다).");
+        }
+    }
+
+    private void requireReview() {
+        if (!reviewTableReady()) {
+            throw new EstateController.NotReadyException(
+                    "NO_REVIEW_TABLE",
+                    "임장 체크리스트가 아직 준비되지 않았습니다(표를 만들어야 합니다).");
+        }
     }
 
     private void requireTarget() {
@@ -714,6 +814,365 @@ public class MemberService {
                 username);
     }
 
+    // ── 임장 체크리스트 ──────────────────────────────────────────────────────
+
+    /** 점수 항목. 화면·SQL·검증이 <b>이 배열 하나</b>를 보게 해 항목을 늘릴 때 빠뜨리지 않는다. */
+    private static final String[] REVIEW_SCORES = {
+        "score_traffic", "score_school", "score_quiet", "score_manage"
+    };
+    private static final int REVIEW_REMARK_MAX = 300;
+
+    /**
+     * 임장 기록을 쓰거나 고친다. <b>전부 비우면 지운다</b> — 메모와 같은 규칙이다
+     * (사람들은 지우려고 내용을 비우지, "삭제" 를 따로 찾지 않는다).
+     *
+     * <p>안 매긴 항목은 <b>null 로 둔다(0 이 아니다)</b>. 0 으로 두면 "최악" 과 "안 봤음" 이
+     * 같은 값이 되어 평균이 깎인다.
+     */
+    public Map<String, Object> saveReview(
+            String username, String propertyType, String aptSeq, Map<String, Object> body) {
+        requireReview();
+        Map<String, Integer> scores = new LinkedHashMap<>();
+        boolean anyScore = false;
+        for (String key : REVIEW_SCORES) {
+            Integer value = reviewScore(body, key);
+            scores.put(key, value);
+            anyScore = anyScore || value != null;
+        }
+        String visitDate = reviewVisitDate(body);
+        Object remarkRaw = body == null ? null : body.get("remark");
+        String remark = remarkRaw == null ? "" : String.valueOf(remarkRaw).trim();
+        if (remark.length() > REVIEW_REMARK_MAX) {
+            throw new EstateController.BadRequestException(
+                    "REMARK_TOO_LONG", "한 줄평은 " + REVIEW_REMARK_MAX + "자까지 쓸 수 있습니다.");
+        }
+
+        /*
+           **첨부가 있으면 비워도 지우지 않는다**(2026-12-01). 점수를 지우려고 별을 모두 끄면
+           행이 사라지는데, 그때 사진까지 함께 사라지면 "지운 적 없는 것" 이 없어진다.
+           첨부를 포함해 정말 아무것도 없을 때만 지운다.
+         */
+        if (!anyScore && visitDate == null && !StringUtils.hasText(remark)
+                && countReviewFiles(username, aptSeq) == 0) {
+            jdbc().update("delete from member.estate_review where username = ? and apt_seq = ?",
+                    username, aptSeq);
+            return Map.of("apt_seq", aptSeq, "saved", false);
+        }
+
+        jdbc().update(
+                "insert into member.estate_review (username, apt_seq, property_type,"
+                        + " score_traffic, score_school, score_quiet, score_manage, visit_date, remark)"
+                        + " values (?, ?, ?, ?, ?, ?, ?, cast(? as date), ?)"
+                        + " on conflict (username, apt_seq) do update set"
+                        + "   score_traffic = excluded.score_traffic,"
+                        + "   score_school  = excluded.score_school,"
+                        + "   score_quiet   = excluded.score_quiet,"
+                        + "   score_manage  = excluded.score_manage,"
+                        + "   visit_date    = excluded.visit_date,"
+                        + "   remark        = excluded.remark,"
+                        + "   update_at     = now()",
+                username, aptSeq, propertyType,
+                scores.get("score_traffic"), scores.get("score_school"),
+                scores.get("score_quiet"), scores.get("score_manage"),
+                visitDate, StringUtils.hasText(remark) ? remark : null);
+        return getReview(username, aptSeq);
+    }
+
+    /**
+     * 한 단지의 기록. <b>첨부 목록도 함께 담는다</b> — 화면이 점수와 사진을 한 자리에서
+     * 보여 주므로, 따로 부르면 창이 두 번에 걸쳐 채워진다. 점수가 없어도 사진만 있을 수 있다.
+     */
+    public Map<String, Object> getReview(String username, String aptSeq) {
+        requireReview();
+        List<Map<String, Object>> rows = jdbc().queryForList(
+                // 별칭 `v` 를 빼지 말 것 — `reviewColumns()` 가 `v.` 로 칸을 적는다
+                "select " + reviewColumns() + " from member.estate_review v"
+                        + " where v.username = ? and v.apt_seq = ?",
+                username, aptSeq);
+        Map<String, Object> result = new LinkedHashMap<>();
+        if (rows.isEmpty()) {
+            result.put("apt_seq", aptSeq);
+            result.put("saved", false);
+        } else {
+            result.putAll(rows.get(0));
+        }
+        result.put("files", listReviewFiles(username, aptSeq));
+        return result;
+    }
+
+    /** 기록을 지우면 <b>붙여 둔 사진·동영상도 함께</b> 지운다(화면이 미리 알린다). */
+    public Map<String, Object> deleteReview(String username, String aptSeq) {
+        requireReview();
+        if (reviewFileTableReady()) {
+            jdbc().update(
+                    "update member.estate_review_file set use_yn = 'n'"
+                            + " where username = ? and apt_seq = ? and use_yn = 'y'",
+                    username, aptSeq);
+        }
+        int removed = jdbc().update(
+                "delete from member.estate_review where username = ? and apt_seq = ?", username, aptSeq);
+        return Map.of("apt_seq", aptSeq, "removed", removed, "saved", false);
+    }
+
+    /**
+     * 내가 점수 매긴 단지 전부. <b>비교 창도 이것을 쓴다</b> — 단지마다 따로 묻지 않고 한 번에
+     * 받아 화면이 단지 키로 찾아 쓴다(한 사람의 행은 많아야 수백 개다).
+     *
+     * <p>단지 이름·좌표는 메모 목록과 <b>같은 방식</b>으로 빌려 온다(이 표에는 이름을 두지 않는다).
+     */
+    public List<Map<String, Object>> listReviews(String username) {
+        requireReview();
+        /*
+          첨부 개수는 **표가 있을 때만** 센다. 없는 표를 조인하면 목록 전체가 오류가 된다.
+          단지마다 따로 세지 않고 한 질의 안에서 센다(목록이 200개까지 올 수 있다).
+        */
+        String fileCounts = reviewFileTableReady()
+                ? "       (select count(*) from member.estate_review_file x"
+                        + "   where x.username = v.username and x.apt_seq = v.apt_seq"
+                        + "     and x.use_yn = 'y' and x.kind = 'PHOTO') as photo_count,"
+                        + " (select count(*) from member.estate_review_file x"
+                        + "   where x.username = v.username and x.apt_seq = v.apt_seq"
+                        + "     and x.use_yn = 'y' and x.kind = 'VIDEO') as video_count,"
+                : " 0 as photo_count, 0 as video_count,";
+        return jdbc().queryForList(
+                "select " + reviewColumns() + ","
+                        + fileCounts
+                        + "       coalesce(f.apt_nm, r.apt_nm, c.apt_nm) as apt_nm,"
+                        + "       coalesce(f.umd_nm, r.umd_nm, c.umd_nm) as umd_nm,"
+                        + "       coalesce(f.sgg_cd, r.sgg_cd, c.sgg_cd) as sgg_cd,"
+                        + "       (f.apt_seq is not null) as favorite,"
+                        + "       c.lon, c.lat"
+                        + "  from member.estate_review v"
+                        + "  left join member.estate_favorite f"
+                        + "    on f.username = v.username and f.apt_seq = v.apt_seq"
+                        + "  left join member.estate_recent r"
+                        + "    on r.username = v.username and r.apt_seq = v.apt_seq"
+                        + "  left join estate.apt_complex c on c.apt_seq = v.apt_seq"
+                        + " where v.username = ?"
+                        + " order by v.update_at desc"
+                        + " limit 200",
+                username);
+    }
+
+    /**
+     * 돌려줄 칸. <b>평균은 DB 가 낸다</b> — 화면 두 곳(단지 상세·비교 창)이 같은 식을
+     * 따로 쓰면 언젠가 어긋난다. 안 매긴 항목은 빼고 나눈다(null 은 평균에서 제외된다).
+     */
+    private String reviewColumns() {
+        return "v.apt_seq, v.property_type,"
+                + " v.score_traffic, v.score_school, v.score_quiet, v.score_manage,"
+                + " to_char(v.visit_date, 'YYYY-MM-DD') as visit_date, v.remark,"
+                + " round(((coalesce(v.score_traffic, 0) + coalesce(v.score_school, 0)"
+                + "        + coalesce(v.score_quiet, 0) + coalesce(v.score_manage, 0))::numeric)"
+                + "       / nullif((case when v.score_traffic is null then 0 else 1 end)"
+                + "              + (case when v.score_school  is null then 0 else 1 end)"
+                + "              + (case when v.score_quiet   is null then 0 else 1 end)"
+                + "              + (case when v.score_manage  is null then 0 else 1 end), 0), 1) as score_avg,"
+                + " to_char(v.update_at, 'YYYY-MM-DD HH24:MI:SS') as update_at,"
+                + " true as saved";
+    }
+
+    /** 점수 한 칸. 1~5 밖이면 400 — 화면 버그를 조용히 저장하지 않는다. */
+    private Integer reviewScore(Map<String, Object> body, String key) {
+        if (body == null || body.get(key) == null) {
+            return null;
+        }
+        Object raw = body.get(key);
+        String text = String.valueOf(raw).trim();
+        if (text.isEmpty() || "0".equals(text)) {
+            // 0 은 화면에서 "지움" 으로 쓴다 — 저장은 null 로 한다
+            return null;
+        }
+        int value;
+        try {
+            value = raw instanceof Number ? ((Number) raw).intValue() : Integer.parseInt(text);
+        } catch (NumberFormatException e) {
+            throw new EstateController.BadRequestException(
+                    "INVALID_SCORE", "점수는 1~5 사이의 숫자여야 합니다.");
+        }
+        if (value < 1 || value > 5) {
+            throw new EstateController.BadRequestException(
+                    "INVALID_SCORE", "점수는 1~5 사이여야 합니다.");
+        }
+        return value;
+    }
+
+    /** 다녀온 날(YYYY-MM-DD). 형식이 틀리면 400 — DB 가 뱉는 오류보다 알아보기 쉽다. */
+    private String reviewVisitDate(Map<String, Object> body) {
+        if (body == null || body.get("visit_date") == null) {
+            return null;
+        }
+        String text = String.valueOf(body.get("visit_date")).trim();
+        if (text.isEmpty()) {
+            return null;
+        }
+        if (!text.matches("\\d{4}-\\d{2}-\\d{2}")) {
+            throw new EstateController.BadRequestException(
+                    "INVALID_DATE", "다녀온 날은 YYYY-MM-DD 형식으로 보내 주세요.");
+        }
+        return text;
+    }
+
+    // ── 임장 사진·동영상 ─────────────────────────────────────────────────────
+
+    /*
+      **상한은 두 겹이다** — 여기(서비스)와 `application.yml` 의 multipart 설정.
+      톰캣 쪽이 더 작으면 우리 메시지 대신 톰캣 오류가 나가 화면이 이유를 알릴 수 없다.
+      바꿀 때는 **둘을 함께** 고칠 것.
+
+      동영상을 크게 열어 두지 않는 이유: 화면이 파일을 **통째로 받아** 재생한다(내 것만 볼 수
+      있어야 해서 주소에 토큰을 실을 수 없다). 크면 재생까지 한참 기다리고 DB 백업도 무거워진다.
+    */
+    private static final int PHOTO_MAX_BYTES = 10 * 1024 * 1024;
+    private static final int VIDEO_MAX_BYTES = 30 * 1024 * 1024;
+    private static final int PHOTO_MAX_COUNT = 10;
+    private static final int VIDEO_MAX_COUNT = 2;
+
+    /**
+     * 첨부 한 개를 올린다.
+     *
+     * <p><b>확장자·Content-Type 을 믿지 않고 파일 앞부분(시그니처)을 본다</b> — 둘 다 보내는
+     * 쪽이 정하는 값이라 이름만 바꾼 파일이 그대로 들어온다(내업 사진에서 쓰는 규칙과 같다).
+     */
+    public Map<String, Object> addReviewFile(
+            String username, String aptSeq, String kindRaw, String fileName, byte[] bytes) {
+        requireReviewFile();
+        String kind = kindRaw == null ? "" : kindRaw.trim().toUpperCase();
+        if (!"PHOTO".equals(kind) && !"VIDEO".equals(kind)) {
+            throw new EstateController.BadRequestException(
+                    "INVALID_KIND", "사진(PHOTO) 또는 동영상(VIDEO) 만 올릴 수 있습니다.");
+        }
+        if (bytes == null || bytes.length == 0) {
+            throw new EstateController.BadRequestException("EMPTY_FILE", "빈 파일입니다.");
+        }
+        int max = "PHOTO".equals(kind) ? PHOTO_MAX_BYTES : VIDEO_MAX_BYTES;
+        if (bytes.length > max) {
+            throw new EstateController.BadRequestException(
+                    "FILE_TOO_LARGE",
+                    ("PHOTO".equals(kind) ? "사진" : "동영상") + "은 "
+                            + (max / (1024 * 1024)) + "MB까지 올릴 수 있습니다.");
+        }
+        String mime = sniffMime(bytes, kind);
+        if (mime == null) {
+            throw new EstateController.BadRequestException(
+                    "UNSUPPORTED_FILE",
+                    "PHOTO".equals(kind)
+                            ? "사진은 JPG · PNG · WebP 만 올릴 수 있습니다."
+                            : "동영상은 MP4 · WebM 만 올릴 수 있습니다.");
+        }
+        int limit = "PHOTO".equals(kind) ? PHOTO_MAX_COUNT : VIDEO_MAX_COUNT;
+        Integer have = jdbc().queryForObject(
+                "select count(*) from member.estate_review_file"
+                        + " where username = ? and apt_seq = ? and kind = ? and use_yn = 'y'",
+                Integer.class, username, aptSeq, kind);
+        if (have != null && have >= limit) {
+            throw new EstateController.BadRequestException(
+                    "TOO_MANY_FILES",
+                    ("PHOTO".equals(kind) ? "사진은 " : "동영상은 ") + limit + "개까지 올릴 수 있습니다.");
+        }
+        String safeName = fileName == null || fileName.isBlank() ? "첨부" : fileName.trim();
+        if (safeName.length() > 255) {
+            safeName = safeName.substring(safeName.length() - 255);
+        }
+        Long fileId = jdbc().queryForObject(
+                "insert into member.estate_review_file"
+                        + " (username, apt_seq, kind, file_name, mime_type, file_size, content)"
+                        + " values (?, ?, ?, ?, ?, ?, ?) returning file_id",
+                Long.class, username, aptSeq, kind, safeName, mime, bytes.length, bytes);
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("file_id", fileId);
+        result.put("kind", kind);
+        result.put("file_name", safeName);
+        result.put("mime_type", mime);
+        result.put("file_size", bytes.length);
+        return result;
+    }
+
+    /** 첨부 목록(내용은 빼고). 사진 먼저, 올린 순서대로. */
+    public List<Map<String, Object>> listReviewFiles(String username, String aptSeq) {
+        if (!reviewFileTableReady()) {
+            // 표가 없으면 빈 목록이다 — 여기서 오류를 내면 임장 기록 전체가 안 열린다
+            return new ArrayList<>();
+        }
+        return jdbc().queryForList(
+                "select file_id, kind, file_name, mime_type, file_size,"
+                        + "       to_char(reg_date, 'YYYY-MM-DD HH24:MI:SS') as reg_date"
+                        + "  from member.estate_review_file"
+                        + " where username = ? and apt_seq = ? and use_yn = 'y'"
+                        + " order by case kind when 'PHOTO' then 0 else 1 end, file_id",
+                username, aptSeq);
+    }
+
+    /**
+     * 첨부 하나의 내용. <b>반드시 username 까지 조건에 넣는다</b> — 번호만으로 내려주면
+     * 번호를 바꿔 가며 남의 사진을 받아 갈 수 있다.
+     */
+    public Map<String, Object> readReviewFile(String username, String aptSeq, long fileId) {
+        requireReviewFile();
+        List<Map<String, Object>> rows = jdbc().queryForList(
+                "select file_name, mime_type, file_size, content"
+                        + "  from member.estate_review_file"
+                        + " where file_id = ? and username = ? and apt_seq = ? and use_yn = 'y'",
+                fileId, username, aptSeq);
+        if (rows.isEmpty()) {
+            throw new EstateController.NotFoundException("NO_FILE", "첨부를 찾을 수 없습니다.");
+        }
+        return rows.get(0);
+    }
+
+    /** 지우기는 소프트 삭제다(내업 사진과 같은 규칙). */
+    public Map<String, Object> removeReviewFile(String username, String aptSeq, long fileId) {
+        requireReviewFile();
+        int removed = jdbc().update(
+                "update member.estate_review_file set use_yn = 'n'"
+                        + " where file_id = ? and username = ? and apt_seq = ? and use_yn = 'y'",
+                fileId, username, aptSeq);
+        if (removed == 0) {
+            throw new EstateController.NotFoundException("NO_FILE", "첨부를 찾을 수 없습니다.");
+        }
+        return Map.of("file_id", fileId, "removed", removed);
+    }
+
+    private int countReviewFiles(String username, String aptSeq) {
+        if (!reviewFileTableReady()) {
+            return 0;
+        }
+        Integer found = jdbc().queryForObject(
+                "select count(*) from member.estate_review_file"
+                        + " where username = ? and apt_seq = ? and use_yn = 'y'",
+                Integer.class, username, aptSeq);
+        return found == null ? 0 : found;
+    }
+
+    /**
+     * 파일 앞부분으로 실제 형식을 가린다. 이름·Content-Type 은 보내는 쪽이 정하는 값이라
+     * 믿지 않는다.
+     */
+    private String sniffMime(byte[] b, String kind) {
+        if ("PHOTO".equals(kind)) {
+            if (b.length > 3 && (b[0] & 0xFF) == 0xFF && (b[1] & 0xFF) == 0xD8 && (b[2] & 0xFF) == 0xFF) {
+                return "image/jpeg";
+            }
+            if (b.length > 8 && (b[0] & 0xFF) == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G') {
+                return "image/png";
+            }
+            if (b.length > 12 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F'
+                    && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P') {
+                return "image/webp";
+            }
+            return null;
+        }
+        // MP4 계열은 4바이트 뒤에 'ftyp' 가 온다. WebM(마트로스카)은 0x1A45DFA3 로 시작한다.
+        if (b.length > 12 && b[4] == 'f' && b[5] == 't' && b[6] == 'y' && b[7] == 'p') {
+            return "video/mp4";
+        }
+        if (b.length > 4 && (b[0] & 0xFF) == 0x1A && (b[1] & 0xFF) == 0x45
+                && (b[2] & 0xFF) == 0xDF && (b[3] & 0xFF) == 0xA3) {
+            return "video/webm";
+        }
+        return null;
+    }
+
     // ── 내 정보 화면 ─────────────────────────────────────────────────────────
 
     /** 즐겨찾기·메모·최근 본 단지 개수와 "새 거래가 있는 단지" 수를 한 번에 센다. */
@@ -727,6 +1186,15 @@ public class MemberService {
                 "select count(*) from member.estate_recent where username = ?", Integer.class, username);
         result.put("note_count", notes == null ? 0 : notes);
         result.put("recent_count", recent == null ? 0 : recent);
+        // 표가 아직 없으면 0 이다 — 여기서 오류를 내면 내 정보 화면 전체가 안 열린다
+        int reviews = 0;
+        if (reviewTableReady()) {
+            Integer counted = jdbc().queryForObject(
+                    "select count(*) from member.estate_review where username = ?",
+                    Integer.class, username);
+            reviews = counted == null ? 0 : counted;
+        }
+        result.put("review_count", reviews);
 
         int alerts = 0;
         int targets = 0;

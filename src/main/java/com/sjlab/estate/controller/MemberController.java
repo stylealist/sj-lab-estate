@@ -2,9 +2,12 @@ package com.sjlab.estate.controller;
 
 import com.sjlab.estate.auth.AuthClient;
 import com.sjlab.estate.service.MemberService;
+import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -13,7 +16,9 @@ import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.multipart.MultipartFile;
 
 /**
  * 로그인한 사람의 것 — <b>즐겨찾기 · 최근 본 단지 · 메모 · 내 정보</b>.
@@ -207,6 +212,107 @@ public class MemberController {
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String auth,
             @PathVariable String aptSeq) {
         return memberService.saveNote(authClient.requireUsername(auth), "apt", aptSeq, "");
+    }
+
+    // ── 임장 체크리스트 ──────────────────────────────────────────────────────
+
+    /**
+     * 내가 점수 매긴 단지 전부. <b>비교 창도 이것을 쓴다</b> — 단지마다 따로 묻지 않고
+     * 한 번 받아 화면이 단지 키로 찾아 쓴다.
+     */
+    @GetMapping("/reviews")
+    public Map<String, Object> reviews(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String auth) {
+        return Map.of("items", memberService.listReviews(authClient.requireUsername(auth)));
+    }
+
+    @GetMapping("/reviews/{aptSeq}")
+    public Map<String, Object> review(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String auth,
+            @PathVariable String aptSeq) {
+        return memberService.getReview(authClient.requireUsername(auth), aptSeq);
+    }
+
+    /** 점수·방문일·한 줄평을 모두 비우고 저장하면 지운다(메모와 같은 규칙). */
+    @PutMapping("/reviews/{aptSeq}")
+    public Map<String, Object> saveReview(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String auth,
+            @PathVariable String aptSeq,
+            @RequestBody(required = false) Map<String, Object> body) {
+        return memberService.saveReview(
+                authClient.requireUsername(auth),
+                text(body, "property_type", "apt"),
+                aptSeq,
+                body);
+    }
+
+    @DeleteMapping("/reviews/{aptSeq}")
+    public Map<String, Object> deleteReview(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String auth,
+            @PathVariable String aptSeq) {
+        return memberService.deleteReview(authClient.requireUsername(auth), aptSeq);
+    }
+
+    // ── 임장 사진·동영상 ─────────────────────────────────────────────────────
+
+    /**
+     * 첨부 올리기. {@code multipart/form-data} 로 {@code file}(필수)·{@code kind}
+     * ({@code PHOTO}/{@code VIDEO})를 받는다.
+     *
+     * <p>확장자·Content-Type 은 믿지 않고 <b>서비스가 파일 앞부분을 본다</b>.
+     */
+    @PostMapping("/reviews/{aptSeq}/files")
+    public ResponseEntity<Map<String, Object>> addReviewFile(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String auth,
+            @PathVariable String aptSeq,
+            @RequestParam("kind") String kind,
+            @RequestParam("file") MultipartFile file) {
+        if (file == null || file.isEmpty()) {
+            throw new EstateController.BadRequestException("EMPTY_FILE", "파일이 비어 있습니다.");
+        }
+        byte[] bytes;
+        try {
+            bytes = file.getBytes();
+        } catch (IOException e) {
+            throw new EstateController.BadRequestException("READ_FAILED", "파일을 읽지 못했습니다.");
+        }
+        Map<String, Object> saved = memberService.addReviewFile(
+                authClient.requireUsername(auth), aptSeq, kind, file.getOriginalFilename(), bytes);
+        return ResponseEntity.status(HttpStatus.CREATED).body(saved);
+    }
+
+    @GetMapping("/reviews/{aptSeq}/files")
+    public Map<String, Object> reviewFiles(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String auth,
+            @PathVariable String aptSeq) {
+        return Map.of("items", memberService.listReviewFiles(authClient.requireUsername(auth), aptSeq));
+    }
+
+    /**
+     * 첨부 내용. <b>캐시하지 않는다</b> — 개인 기록이라 공용 프록시에 남으면 안 된다
+     * (내업 사진은 공용 데이터라 캐시하지만 여기는 다르다).
+     */
+    @GetMapping("/reviews/{aptSeq}/files/{fileId}")
+    public ResponseEntity<byte[]> reviewFile(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String auth,
+            @PathVariable String aptSeq,
+            @PathVariable long fileId) {
+        Map<String, Object> row =
+                memberService.readReviewFile(authClient.requireUsername(auth), aptSeq, fileId);
+        byte[] content = (byte[]) row.get("content");
+        return ResponseEntity.ok()
+                .header(HttpHeaders.CONTENT_TYPE, String.valueOf(row.get("mime_type")))
+                .header(HttpHeaders.CACHE_CONTROL, "no-store")
+                .header(HttpHeaders.CONTENT_LENGTH, String.valueOf(content.length))
+                .body(content);
+    }
+
+    @DeleteMapping("/reviews/{aptSeq}/files/{fileId}")
+    public Map<String, Object> deleteReviewFile(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String auth,
+            @PathVariable String aptSeq,
+            @PathVariable long fileId) {
+        return memberService.removeReviewFile(authClient.requireUsername(auth), aptSeq, fileId);
     }
 
     /**
