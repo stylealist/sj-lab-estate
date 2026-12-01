@@ -346,6 +346,245 @@
     </select>
 
     <!--
+      지도 데이터(map 스키마)를 읽을 권한이 있는지. 권한이 없는 것은 **정상 상태**다
+      (GRANT 는 DB 담당자가 실행한다) — 그때는 편의시설 줄만 숨기고 나머지는 그대로 돈다.
+      `has_table_privilege` 는 권한이 없어도 누구나 부를 수 있다.
+    -->
+    <select id="existsFacilityGrant" resultType="string">
+        select case when has_schema_privilege(current_user, 'map', 'USAGE')
+                     and has_table_privilege(current_user, 'map.convenience_store', 'SELECT')
+                    then 'y' else null end
+    </select>
+
+    <!--
+      화면 영역(bbox, EPSG:3857) 안의 생활 편의시설 — **지도 레이어용**(2026-11-27).
+
+      **종류마다 따로 상한을 둔다.** 한 묶음에 상한을 걸면 먼저 읽힌 종류가 자리를 다 차지해
+      다른 종류가 한 점도 안 나온다(버스정류장 20.6만 · 병원 7.8만 행).
+
+      표 이름은 `<choose>` 안에 **글자로 박아** 둔다 — 화면이 보낸 값을 그대로 이름에 넣으면
+      주입 통로가 된다. 서비스도 받기 전에 아는 종류만 걸러 낸다(두 겹).
+
+      `&&` 는 GiST 인덱스를 탄다. 좌표는 3857 로 저장돼 있고 화면이 쓰기 좋게 경위도로 바꿔 준다.
+
+      **상한에 걸릴 때 한쪽에만 몰리지 않게 격자로 골라 뽑는다**(2026-12-01 사용자 지적:
+      "줌아웃하면 레이어가 한 곳에만 모여서 나온다"). 그냥 `limit` 만 걸면 DB 가 읽은 순서대로
+      앞에서 끊어 **화면 넓이의 1/10 안에만 300개가 들어찼다**(편의점 실측: 퍼진 범위
+      0.0665도 x 0.0496도 / 화면 0.2515도 x 0.1352도). 지금은 bbox 를 perKind 개 칸으로 나눠
+      **칸마다 한 개씩 먼저 뽑고** 그다음 두 번째를 뽑는 순서로 자른다(row_number -> order by rn).
+      개수가 상한 이하면 전부 나오고, 넘으면 화면 전체에 고르게 퍼진 표본이 나온다
+      (고친 뒤 실측 0.2510도 x 0.1334도 — 화면 전체). 지도 서비스의 WFS 조회도 같은 방식이다.
+
+      **CCTV 만 `stream`(영상 주소)을 함께 보낸다**(2026-12-01). 나머지 종류는 `null` 이다 —
+      union all 은 가지마다 칸 수가 같아야 해서 빈 칸이라도 자리를 맞춘다. 이 주소는 `info`
+      (화면이 글로 늘어놓는 항목)에 넣지 않는다 — 글자로 보여 줄 값이 아니라 **영상 재생에
+      쓰는 값**이라, 섞으면 팝업에 긴 주소가 한 줄 찍힌다. 주소는 **두 시간쯤 지나면 만료**되고
+      scheduler 가 다시 받아 채운다(그래서 지도 서비스도 기동 시 한 번 즉시 수집한다).
+
+      **고를 때는 좌표만 읽고, 주소·운영시간은 뽑힌 것에만 붙인다**(ctid 로 되짚는다).
+      한 번에 하면 버려질 1만 2천 건의 json_build_object 까지 만들어 **170ms** 가 걸린다 —
+      나눠서 **36ms**(병원 실측). 지도를 옮길 때마다 도는 질의라 이 차이가 그대로 체감된다.
+    -->
+    <select id="selectFacilityPins" resultType="string">
+        with bounds as (
+            select ST_MakeEnvelope(#{minX}, #{minY}, #{maxX}, #{maxY}, 3857) as box,
+                   #{minX}::double precision as min_x,
+                   #{minY}::double precision as min_y,
+                   greatest((#{maxX}::double precision - #{minX}::double precision)
+                            / ceil(sqrt(#{perKind}::double precision)), 1e-6) as cell_w,
+                   greatest((#{maxY}::double precision - #{minY}::double precision)
+                            / ceil(sqrt(#{perKind}::double precision)), 1e-6) as cell_h
+        )
+        select coalesce(json_agg(json_build_object(
+                   'kind', f.kind, 'name', f.name, 'info', f.info, 'stream', f.stream, 'lon', f.lon, 'lat', f.lat))::text, '[]')
+          from (
+        <foreach collection="kinds" item="k" separator=" union all ">
+            <choose>
+                <when test="k == 'convenience_store'">
+(
+                    select 'convenience_store' as kind, x.fclty_nm as name,
+                           json_build_object('상호명', x.fclty_nm, '주소', x.adres, '도로명주소', x.rn_adres) as info,
+                           ST_X(ST_Transform(x.geom, 4326)) as lon,
+                           ST_Y(ST_Transform(x.geom, 4326)) as lat,
+                           null::text as stream
+                      from map.convenience_store x
+                      join (
+                             select r.tid from (
+                               select x2.ctid as tid,
+                                      row_number() over (
+                                          partition by floor((ST_X(x2.geom) - b.min_x) / b.cell_w),
+                                                       floor((ST_Y(x2.geom) - b.min_y) / b.cell_h)) as rn
+                                 from map.convenience_store x2, bounds b
+                                where x2.geom &amp;&amp; b.box
+                             ) r order by r.rn limit #{perKind}
+                           ) p on p.tid = x.ctid
+                    )
+                </when>
+                <when test="k == 'bus_stop_info'">
+(
+                    select 'bus_stop_info' as kind, x.stop_name as name,
+                           json_build_object('정류장명', x.stop_name, '관리도시명', x.city_mgmt_name, '도시명', x.city_name, '정보수집일', x.collected_on::text) as info,
+                           ST_X(ST_Transform(x.geom, 4326)) as lon,
+                           ST_Y(ST_Transform(x.geom, 4326)) as lat,
+                           null::text as stream
+                      from map.bus_stop_info x
+                      join (
+                             select r.tid from (
+                               select x2.ctid as tid,
+                                      row_number() over (
+                                          partition by floor((ST_X(x2.geom) - b.min_x) / b.cell_w),
+                                                       floor((ST_Y(x2.geom) - b.min_y) / b.cell_h)) as rn
+                                 from map.bus_stop_info x2, bounds b
+                                where x2.geom &amp;&amp; b.box
+                             ) r order by r.rn limit #{perKind}
+                           ) p on p.tid = x.ctid
+                    )
+                </when>
+                <when test="k == 'pharmacy'">
+(
+                    select 'pharmacy' as kind, x.duty_name as name,
+                           json_build_object('약국명', x.duty_name, '주소', x.duty_addr, '전화번호', x.duty_tel1, '운영시간', nullif(array_to_string(array_remove(array[case when nullif(trim(x.duty_time1s),'') is not null and nullif(trim(x.duty_time1c),'') is not null then '월: ' || left(x.duty_time1s,2) || '시 ~ ' || left(x.duty_time1c,2) || '시' end,case when nullif(trim(x.duty_time2s),'') is not null and nullif(trim(x.duty_time2c),'') is not null then '화: ' || left(x.duty_time2s,2) || '시 ~ ' || left(x.duty_time2c,2) || '시' end,case when nullif(trim(x.duty_time3s),'') is not null and nullif(trim(x.duty_time3c),'') is not null then '수: ' || left(x.duty_time3s,2) || '시 ~ ' || left(x.duty_time3c,2) || '시' end,case when nullif(trim(x.duty_time4s),'') is not null and nullif(trim(x.duty_time4c),'') is not null then '목: ' || left(x.duty_time4s,2) || '시 ~ ' || left(x.duty_time4c,2) || '시' end,case when nullif(trim(x.duty_time5s),'') is not null and nullif(trim(x.duty_time5c),'') is not null then '금: ' || left(x.duty_time5s,2) || '시 ~ ' || left(x.duty_time5c,2) || '시' end,case when nullif(trim(x.duty_time6s),'') is not null and nullif(trim(x.duty_time6c),'') is not null then '토: ' || left(x.duty_time6s,2) || '시 ~ ' || left(x.duty_time6c,2) || '시' end], null), chr(10)), '')) as info,
+                           ST_X(ST_Transform(x.geom, 4326)) as lon,
+                           ST_Y(ST_Transform(x.geom, 4326)) as lat,
+                           null::text as stream
+                      from map.pharmacy x
+                      join (
+                             select r.tid from (
+                               select x2.ctid as tid,
+                                      row_number() over (
+                                          partition by floor((ST_X(x2.geom) - b.min_x) / b.cell_w),
+                                                       floor((ST_Y(x2.geom) - b.min_y) / b.cell_h)) as rn
+                                 from map.pharmacy x2, bounds b
+                                where x2.geom &amp;&amp; b.box
+                             ) r order by r.rn limit #{perKind}
+                           ) p on p.tid = x.ctid
+                    )
+                </when>
+                <when test="k == 'hospital'">
+(
+                    select 'hospital' as kind, x.duty_name as name,
+                           json_build_object('병원명', x.duty_name, '병원분류', x.duty_div_nam, '주소', x.duty_addr, '전화번호', x.duty_tel1, '응급실운영여부', case x.duty_eryn when '1' then '운영함' when '2' then '운영하지 않음' else null end, '운영시간', nullif(array_to_string(array_remove(array[case when nullif(trim(x.duty_time1s),'') is not null and nullif(trim(x.duty_time1c),'') is not null then '월: ' || left(x.duty_time1s,2) || '시 ~ ' || left(x.duty_time1c,2) || '시' end,case when nullif(trim(x.duty_time2s),'') is not null and nullif(trim(x.duty_time2c),'') is not null then '화: ' || left(x.duty_time2s,2) || '시 ~ ' || left(x.duty_time2c,2) || '시' end,case when nullif(trim(x.duty_time3s),'') is not null and nullif(trim(x.duty_time3c),'') is not null then '수: ' || left(x.duty_time3s,2) || '시 ~ ' || left(x.duty_time3c,2) || '시' end,case when nullif(trim(x.duty_time4s),'') is not null and nullif(trim(x.duty_time4c),'') is not null then '목: ' || left(x.duty_time4s,2) || '시 ~ ' || left(x.duty_time4c,2) || '시' end,case when nullif(trim(x.duty_time5s),'') is not null and nullif(trim(x.duty_time5c),'') is not null then '금: ' || left(x.duty_time5s,2) || '시 ~ ' || left(x.duty_time5c,2) || '시' end,case when nullif(trim(x.duty_time6s),'') is not null and nullif(trim(x.duty_time6c),'') is not null then '토: ' || left(x.duty_time6s,2) || '시 ~ ' || left(x.duty_time6c,2) || '시' end], null), chr(10)), '')) as info,
+                           ST_X(ST_Transform(x.geom, 4326)) as lon,
+                           ST_Y(ST_Transform(x.geom, 4326)) as lat,
+                           null::text as stream
+                      from map.hospital x
+                      join (
+                             select r.tid from (
+                               select x2.ctid as tid,
+                                      row_number() over (
+                                          partition by floor((ST_X(x2.geom) - b.min_x) / b.cell_w),
+                                                       floor((ST_Y(x2.geom) - b.min_y) / b.cell_h)) as rn
+                                 from map.hospital x2, bounds b
+                                where x2.geom &amp;&amp; b.box
+                             ) r order by r.rn limit #{perKind}
+                           ) p on p.tid = x.ctid
+                    )
+                </when>
+                <when test="k == 'government_office'">
+(
+                    select 'government_office' as kind, x.fclty_nm as name,
+                           json_build_object('시설명', x.fclty_nm, '주소', x.adres, '전화번호', x.telno) as info,
+                           ST_X(ST_Transform(x.geom, 4326)) as lon,
+                           ST_Y(ST_Transform(x.geom, 4326)) as lat,
+                           null::text as stream
+                      from map.government_office x
+                      join (
+                             select r.tid from (
+                               select x2.ctid as tid,
+                                      row_number() over (
+                                          partition by floor((ST_X(x2.geom) - b.min_x) / b.cell_w),
+                                                       floor((ST_Y(x2.geom) - b.min_y) / b.cell_h)) as rn
+                                 from map.government_office x2, bounds b
+                                where x2.geom &amp;&amp; b.box
+                             ) r order by r.rn limit #{perKind}
+                           ) p on p.tid = x.ctid
+                    )
+                </when>
+                <when test="k == 'cctv_info'">
+(
+                    select 'cctv_info' as kind, x.cctv_name as name,
+                           json_build_object('CCTV명', x.cctv_name) as info,
+                           ST_X(ST_Transform(x.geom, 4326)) as lon,
+                           ST_Y(ST_Transform(x.geom, 4326)) as lat,
+                           x.cctv_url as stream
+                      from map.cctv_info x
+                      join (
+                             select r.tid from (
+                               select x2.ctid as tid,
+                                      row_number() over (
+                                          partition by floor((ST_X(x2.geom) - b.min_x) / b.cell_w),
+                                                       floor((ST_Y(x2.geom) - b.min_y) / b.cell_h)) as rn
+                                 from map.cctv_info x2, bounds b
+                                where x2.geom &amp;&amp; b.box
+                             ) r order by r.rn limit #{perKind}
+                           ) p on p.tid = x.ctid
+                    )
+                </when>
+            </choose>
+        </foreach>
+          ) f
+    </select>
+
+    <!--
+      단지 반경 안의 생활 편의시설 수와 가장 가까운 거리.
+
+      **사각형(&&)으로 먼저 추리고 거리를 잰다.** 거리 조건만 쓰면 GiST 인덱스를 타지 못해
+      버스정류장 20.6만 행을 전부 훑는다. 사각형은 EPSG:3857 이고 그 단위는 적도 기준이라
+      서울(위도 37.5°)에서는 실제보다 **짧게** 잡힌다 — 그래서 넉넉히 1.6배로 넓힌 뒤,
+      정확한 거리는 geography(실제 지표 거리)로 다시 걸러 낸다(실측에서 결과가 같았다).
+
+      편의시설 좌표는 EPSG:3857, 단지 좌표는 경위도다. 좌표가 없는 단지는 행이 0개로 나온다.
+    -->
+    <select id="selectNearbyFacilities" resultType="map">
+        with c as (
+            select ST_SetSRID(ST_MakePoint(lon, lat), 4326) as p4326
+              from estate.apt_complex
+             where sgg_cd = #{sggCd}
+               and apt_seq = #{aptSeq}
+               and lon is not null
+        ), b as (
+            select p4326::geography as g,
+                   ST_Expand(ST_Transform(p4326, 3857), #{radius} * 1.6) as box
+              from c
+        )
+        select 'convenience_store' as kind, count(*) as cnt,
+               round(min(ST_Distance(ST_Transform(x.geom, 4326)::geography, b.g)))::int as nearest_m
+          from b join map.convenience_store x
+            on x.geom &amp;&amp; b.box
+           and ST_DWithin(ST_Transform(x.geom, 4326)::geography, b.g, #{radius})
+        union all
+        select 'bus_stop_info', count(*),
+               round(min(ST_Distance(ST_Transform(x.geom, 4326)::geography, b.g)))::int
+          from b join map.bus_stop_info x
+            on x.geom &amp;&amp; b.box
+           and ST_DWithin(ST_Transform(x.geom, 4326)::geography, b.g, #{radius})
+        union all
+        select 'pharmacy', count(*),
+               round(min(ST_Distance(ST_Transform(x.geom, 4326)::geography, b.g)))::int
+          from b join map.pharmacy x
+            on x.geom &amp;&amp; b.box
+           and ST_DWithin(ST_Transform(x.geom, 4326)::geography, b.g, #{radius})
+        union all
+        select 'hospital', count(*),
+               round(min(ST_Distance(ST_Transform(x.geom, 4326)::geography, b.g)))::int
+          from b join map.hospital x
+            on x.geom &amp;&amp; b.box
+           and ST_DWithin(ST_Transform(x.geom, 4326)::geography, b.g, #{radius})
+        union all
+        select 'government_office', count(*),
+               round(min(ST_Distance(ST_Transform(x.geom, 4326)::geography, b.g)))::int
+          from b join map.government_office x
+            on x.geom &amp;&amp; b.box
+           and ST_DWithin(ST_Transform(x.geom, 4326)::geography, b.g, #{radius})
+        union all
+        select 'cctv_info', count(*),
+               round(min(ST_Distance(ST_Transform(x.geom, 4326)::geography, b.g)))::int
+          from b join map.cctv_info x
+            on x.geom &amp;&amp; b.box
+           and ST_DWithin(ST_Transform(x.geom, 4326)::geography, b.g, #{radius})
+    </select>
+
+    <!--
       고른 단지 하나의 테두리. **여러 개를 한 번에 내보내지 않는다** — 필지 폴리곤은 단지 하나가
       수십 KB 라, 화면에 보이는 단지 300개를 통째로 보내면 핀 응답이 수 MB 가 된다.
       좌표는 6자리로 줄인다(1m 안쪽, 화면에서 차이 없음).

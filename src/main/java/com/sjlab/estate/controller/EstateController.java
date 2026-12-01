@@ -1,6 +1,7 @@
 package com.sjlab.estate.controller;
 
 import com.sjlab.estate.service.EstateService;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -219,6 +220,48 @@ public class EstateController {
      * <p>아직 못 받았으면 404 가 아니라 <b>{@code available:false}</b> 로 답한다
      * (테두리가 없어도 핀·팝업은 정상이어야 한다).
      */
+    /**
+     * 단지 반경 안의 <b>생활 편의시설</b>(2026-11-27) — 편의점·버스정류장·약국·병원·관공서·CCTV.
+     *
+     * <p><b>같은 DB 안에 이미 있는 지도 데이터를 읽기만 한다</b>(지도 서비스가 모아 둔 것).
+     * 새로 수집하지 않고 외부 API 도 부르지 않는다.
+     *
+     * <p>권한이 없으면 404 가 아니라 <b>{@code ready:false}</b> 로 답한다 — 편의시설이 없어도
+     * 단지 상세의 시세·거래 내역은 그대로 보여야 한다(테두리와 같은 규칙).
+     */
+    /**
+     * 화면 영역 안의 <b>생활 편의시설</b>(지도 레이어, 2026-11-27).
+     *
+     * <p>지도 서비스가 모아 둔 `map` 스키마를 <b>같은 DB 안에서 읽기만</b> 한다. `bbox` 는
+     * 단지 핀과 <b>같은 형식·같은 좌표계</b>(EPSG:3857)이고, `kinds` 는 쉼표로 나눈 종류다.
+     *
+     * <p>고른 종류가 없으면 빈 목록을 바로 돌려준다 — 화면이 레이어를 모두 끄면 호출이
+     * 아예 DB 까지 가지 않는다.
+     */
+    @GetMapping(value = "/{propertyType}/map/facilities", produces = "application/json")
+    public ResponseEntity<String> mapFacilities(
+            @PathVariable String propertyType,
+            @RequestParam String bbox,
+            @RequestParam(required = false, defaultValue = "") String kinds) {
+        checkPropertyType(propertyType);
+        double[] box = parseBbox(bbox);
+        List<String> picked =
+                kinds.isBlank() ? List.of() : Arrays.asList(kinds.split(","));
+        return ResponseEntity.ok()
+                // 시설 위치는 자주 바뀌지 않는다 — 지도를 움직일 때마다 다시 받지 않게 둔다.
+                .header("Cache-Control", "public, max-age=300")
+                .body(estateService.getMapFacilities(box[0], box[1], box[2], box[3], picked));
+    }
+
+    @GetMapping("/{propertyType}/complexes/{aptSeq}/nearby")
+    public Map<String, Object> complexNearby(
+            @PathVariable String propertyType,
+            @PathVariable String aptSeq,
+            @RequestParam(required = false, defaultValue = "500") int radius) {
+        checkPropertyType(propertyType);
+        return estateService.getNearbyFacilities(aptSeq, radius);
+    }
+
     @GetMapping(value = "/{propertyType}/complexes/{aptSeq}/boundary", produces = "application/json")
     public ResponseEntity<String> complexBoundary(
             @PathVariable String propertyType,

@@ -677,6 +677,101 @@ public class EstateService {
     private volatile boolean boundaryColumnExists = false;
     private volatile long boundaryColumnCheckedAt = 0L;
 
+    /**
+     * 지도 데이터(`map` 스키마) 읽기 권한이 있는지. <b>없는 것이 정상 상태</b>다 —
+     * GRANT 는 DB 담당자가 실행한다(`sj-lab/db/map/map_grant_openapi_svc.sql`).
+     * 표·컬럼 확인과 같은 규칙으로 <b>한 번 있다고 확인하면 뒤집지 않는다.</b>
+     */
+    private volatile boolean facilityGrantExists = false;
+    private volatile long facilityGrantCheckedAt = 0L;
+
+    private boolean facilityGrantReady() {
+        if (facilityGrantExists) {
+            return true;
+        }
+        long now = System.currentTimeMillis();
+        if (now - facilityGrantCheckedAt > 60_000L) {
+            try {
+                facilityGrantExists = mapper().existsFacilityGrant() != null;
+            } catch (RuntimeException e) {
+                log.info("지도 데이터 권한 확인 실패: {}", e.getClass().getSimpleName());
+            }
+            facilityGrantCheckedAt = now;
+        }
+        return facilityGrantExists;
+    }
+
+    /**
+     * 단지 반경 안의 <b>생활 편의시설</b>(편의점·버스정류장·약국·병원·관공서·CCTV).
+     *
+     * <p>지도 서비스가 이미 모아 둔 자료를 <b>같은 DB 안에서 읽기만</b> 한다 — 새로 수집하지
+     * 않는다. 권한이 없으면 오류가 아니라 {@code ready:false} 로 답하고 화면이 그 줄을 숨긴다.
+     *
+     * <p>개수와 <b>가장 가까운 거리</b>를 함께 준다. 개수만으로는 "500m 안에 병원 90개" 가
+     * 얼마나 가까운지 알 수 없다.
+     *
+     * @param radius 반경(m). 걸어서 갈 만한 거리라 기본 500m 이고 상한을 둔다 — 넓히면
+     *               사각형이 커져 훑는 양이 함께 늘어난다.
+     */
+    public Map<String, Object> getNearbyFacilities(String aptSeq, int radius) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        int capped = Math.max(100, Math.min(radius, 2000));
+        result.put("radius_m", capped);
+        if (!facilityGrantReady()) {
+            result.put("ready", false);
+            result.put("reason", "NO_GRANT");
+            result.put("message", "지도 데이터를 읽을 권한이 아직 없습니다.");
+            result.put("items", List.of());
+            return result;
+        }
+        List<Map<String, Object>> rows =
+                mapper().selectNearbyFacilities(sggCdOf(aptSeq), aptSeq, capped);
+        result.put("ready", true);
+        result.put("reason", "READY");
+        // 좌표가 없는 단지는 행이 0개다 — 화면이 "주변 정보 없음" 으로 읽을 수 있게 그대로 둔다.
+        result.put("items", rows == null ? List.of() : rows);
+        return result;
+    }
+
+    /** 지도 레이어로 켤 수 있는 종류. <b>여기 없는 값은 받지 않는다</b>(표 이름을 고르는 열쇠다). */
+    private static final List<String> FACILITY_KINDS = List.of(
+            "convenience_store", "bus_stop_info", "pharmacy",
+            "hospital", "government_office", "cctv_info");
+
+    /** 한 종류가 한 화면에 올릴 수 있는 점의 수. 넘으면 지도가 버벅인다. */
+    private static final int FACILITY_PER_KIND = 300;
+
+    /**
+     * 화면 영역 안의 생활 편의시설(지도 레이어, 2026-11-27).
+     *
+     * <p><b>종류마다 따로 상한을 둔다.</b> 한 묶음에 걸면 먼저 읽힌 종류가 자리를 다 차지해
+     * 다른 종류가 한 점도 안 나온다(버스정류장 20.6만 · 병원 7.8만 행).
+     *
+     * <p>모르는 종류는 <b>조용히 버린다</b> — 표 이름을 고르는 열쇠라 그대로 흘려보내지 않는다.
+     * 권한이 없으면 오류가 아니라 {@code ready:false} 다(단지 상세 쪽과 같은 규칙).
+     */
+    public String getMapFacilities(
+            double minX, double minY, double maxX, double maxY, List<String> kinds) {
+        List<String> picked = new ArrayList<>();
+        if (kinds != null) {
+            for (String kind : kinds) {
+                String trimmed = kind == null ? "" : kind.trim();
+                if (FACILITY_KINDS.contains(trimmed) && !picked.contains(trimmed)) {
+                    picked.add(trimmed);
+                }
+            }
+        }
+        if (picked.isEmpty()) {
+            return "{\"ready\":true,\"items\":[]}";
+        }
+        if (!facilityGrantReady()) {
+            return "{\"ready\":false,\"reason\":\"NO_GRANT\",\"items\":[]}";
+        }
+        String items = mapper().selectFacilityPins(minX, minY, maxX, maxY, picked, FACILITY_PER_KIND);
+        return "{\"ready\":true,\"per_kind_limit\":" + FACILITY_PER_KIND
+                + ",\"items\":" + (items == null ? "[]" : items) + "}";
+    }
+
     private boolean boundaryColumnReady() {
         if (!complexTableReady()) {
             return false;

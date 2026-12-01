@@ -120,6 +120,35 @@ public interface EstateMapper {
     /** 테두리 컬럼이 있는지(없으면 null). 좌표 표보다 나중에 더해진 컬럼이다. */
     String existsComplexBoundaryColumn();
 
+    /** 지도 데이터(map 스키마)를 읽을 권한이 있는지. 없으면 편의시설 줄을 숨긴다. */
+    String existsFacilityGrant();
+
+    /**
+     * 단지 반경 안의 <b>생활 편의시설 수와 가장 가까운 거리</b>.
+     *
+     * <p>지도 서비스가 모아 둔 `map` 스키마를 <b>읽기만</b> 한다 — 같은 DB 안에 이미 있는
+     * 자료라 새로 수집하지 않는다.
+     *
+     * <p><b>사각형으로 먼저 추리고 거리를 잰다.</b> 거리 조건만 쓰면 GiST 인덱스를 타지 못해
+     * 버스정류장 20.6만 행을 전부 훑는다(실측에서 같은 결과가 나오는 것을 확인).
+     */
+    List<Map<String, Object>> selectNearbyFacilities(
+            @Param("sggCd") String sggCd,
+            @Param("aptSeq") String aptSeq,
+            @Param("radius") int radius);
+
+    /**
+     * 화면 영역 안의 생활 편의시설 — <b>지도 레이어용</b>. 종류마다 따로 상한을 둔다.
+     * 돌려주는 값은 {@code [{kind,name,lon,lat}, …]} JSON 문자열이다.
+     */
+    String selectFacilityPins(
+            @Param("minX") double minX,
+            @Param("minY") double minY,
+            @Param("maxX") double maxX,
+            @Param("maxY") double maxY,
+            @Param("kinds") List<String> kinds,
+            @Param("perKind") int perKind);
+
     /** 고른 단지 하나의 테두리(연속지적도 필지, EPSG:4326 GeoJSON). */
     Map<String, Object> selectComplexBoundary(
             @Param("sggCd") String sggCd, @Param("aptSeq") String aptSeq);
