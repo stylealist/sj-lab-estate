@@ -63,6 +63,10 @@ public class MemberService {
     private volatile boolean reviewFileReady = false;
     private volatile long reviewFileProbedAt = 0L;
 
+    /** 주차 점수·사진 설명 컬럼(2026-12-02). 나중에 더한 칸이라 또 따로 확인한다. */
+    private volatile boolean reviewExtraReady = false;
+    private volatile long reviewExtraProbedAt = 0L;
+
     /**
      * <b>@Qualifier 를 빼지 말 것.</b> Spring Boot 는 DataSource 가 하나로 보이면
      * (실거래 쪽이 @Primary 다) 그 위에 {@code jdbcTemplate} 빈을 자동으로 하나 더 만든다.
@@ -108,6 +112,12 @@ public class MemberService {
         result.put("review_ready", ready && reviewTableReady());
         // 사진·동영상은 표가 또 하나다 — 점수만 쓰는 상태도 정상이라 따로 알린다
         result.put("review_file_ready", ready && reviewFileTableReady());
+        /*
+          주차 점수·사진 설명은 **나중에 더한 칸**이라 또 따로 알린다
+          (`db/estate/estate_member_review_extra.sql`). 없으면 화면이 그 두 가지만 숨기고
+          교통·학군·소음·관리·한 줄평·사진은 그대로 쓴다.
+        */
+        result.put("review_extra_ready", ready && reviewExtraColumnsReady());
         return result;
     }
 
@@ -254,6 +264,42 @@ public class MemberService {
             reviewFileReady = false;
         }
         return reviewFileReady;
+    }
+
+    /**
+     * 주차 점수(`estate_review.score_parking`)와 사진 설명(`estate_review_file.caption`)이
+     * 둘 다 있는지. <b>한 스크립트가 둘을 함께 만들므로 함께 센다</b> — 한쪽만 있는 상태는
+     * 실행이 중간에 끊긴 경우뿐이고, 그때는 둘 다 끄는 편이 덜 헷갈린다.
+     */
+    private boolean reviewExtraColumnsReady() {
+        if (reviewExtraReady) {
+            return true;
+        }
+        if (!tablesReady()) {
+            return false;
+        }
+        if (System.currentTimeMillis() - reviewExtraProbedAt < PROBE_TTL_MS) {
+            return false;
+        }
+        reviewExtraProbedAt = System.currentTimeMillis();
+        JdbcTemplate jdbcTemplate = jdbcProvider.getIfAvailable();
+        if (jdbcTemplate == null) {
+            return false;
+        }
+        try {
+            Integer found = jdbcTemplate.queryForObject(
+                    "select count(*) from information_schema.columns"
+                            + " where (table_schema = 'member' and table_name = 'estate_review'"
+                            + "        and column_name = 'score_parking')"
+                            + "    or (table_schema = 'member' and table_name = 'estate_review_file'"
+                            + "        and column_name = 'caption')",
+                    Integer.class);
+            reviewExtraReady = found != null && found == 2;
+        } catch (RuntimeException e) {
+            log.info("임장 보강 컬럼 확인 실패: {}", e.getClass().getSimpleName());
+            reviewExtraReady = false;
+        }
+        return reviewExtraReady;
     }
 
     private void requireReviewFile() {
@@ -864,10 +910,25 @@ public class MemberService {
 
     // ── 임장 체크리스트 ──────────────────────────────────────────────────────
 
-    /** 점수 항목. 화면·SQL·검증이 <b>이 배열 하나</b>를 보게 해 항목을 늘릴 때 빠뜨리지 않는다. */
+    /**
+     * 점수 항목. 화면·SQL·검증이 <b>이 배열 하나</b>를 보게 해 항목을 늘릴 때 빠뜨리지 않는다.
+     *
+     * <p><b>주차는 나중에 더한 칸이라 따로다</b> — 컬럼이 아직 없는 DB 에서 섞어 쓰면 질의가
+     * 통째로 깨진다. 컬럼이 있을 때만 뒤에 붙인다({@link #reviewScoreColumns()}).
+     */
     private static final String[] REVIEW_SCORES = {
         "score_traffic", "score_school", "score_quiet", "score_manage"
     };
+    private static final String REVIEW_SCORE_PARKING = "score_parking";
+
+    /** 지금 쓸 수 있는 점수 칸. 주차 컬럼이 없으면 넷뿐이다. */
+    private java.util.List<String> reviewScoreColumns() {
+        java.util.List<String> list = new ArrayList<>(java.util.Arrays.asList(REVIEW_SCORES));
+        if (reviewExtraColumnsReady()) {
+            list.add(REVIEW_SCORE_PARKING);
+        }
+        return list;
+    }
     private static final int REVIEW_REMARK_MAX = 300;
 
     /**
@@ -880,9 +941,10 @@ public class MemberService {
     public Map<String, Object> saveReview(
             String username, String propertyType, String aptSeq, Map<String, Object> body) {
         requireReview();
+        java.util.List<String> columns = reviewScoreColumns();
         Map<String, Integer> scores = new LinkedHashMap<>();
         boolean anyScore = false;
-        for (String key : REVIEW_SCORES) {
+        for (String key : columns) {
             Integer value = reviewScore(body, key);
             scores.put(key, value);
             anyScore = anyScore || value != null;
@@ -907,22 +969,38 @@ public class MemberService {
             return Map.of("apt_seq", aptSeq, "saved", false);
         }
 
+        /*
+          **칸 목록으로 문장을 만든다.** 주차 컬럼이 없는 DB 에서도 같은 코드가 돌아야 하고,
+          항목을 또 늘릴 때 `REVIEW_SCORES` 한 곳만 고치면 되게 한다.
+        */
+        StringBuilder cols = new StringBuilder();
+        StringBuilder vals = new StringBuilder();
+        StringBuilder sets = new StringBuilder();
+        for (String key : columns) {
+            cols.append(key).append(", ");
+            vals.append("?, ");
+            sets.append("  ").append(key).append(" = excluded.").append(key).append(",");
+        }
+        java.util.List<Object> args = new ArrayList<>();
+        args.add(username);
+        args.add(aptSeq);
+        args.add(propertyType);
+        for (String key : columns) {
+            args.add(scores.get(key));
+        }
+        args.add(visitDate);
+        args.add(StringUtils.hasText(remark) ? remark : null);
+
         jdbc().update(
-                "insert into member.estate_review (username, apt_seq, property_type,"
-                        + " score_traffic, score_school, score_quiet, score_manage, visit_date, remark)"
-                        + " values (?, ?, ?, ?, ?, ?, ?, cast(? as date), ?)"
+                "insert into member.estate_review (username, apt_seq, property_type, "
+                        + cols + "visit_date, remark)"
+                        + " values (?, ?, ?, " + vals + "cast(? as date), ?)"
                         + " on conflict (username, apt_seq) do update set"
-                        + "   score_traffic = excluded.score_traffic,"
-                        + "   score_school  = excluded.score_school,"
-                        + "   score_quiet   = excluded.score_quiet,"
-                        + "   score_manage  = excluded.score_manage,"
+                        + sets
                         + "   visit_date    = excluded.visit_date,"
                         + "   remark        = excluded.remark,"
                         + "   update_at     = now()",
-                username, aptSeq, propertyType,
-                scores.get("score_traffic"), scores.get("score_school"),
-                scores.get("score_quiet"), scores.get("score_manage"),
-                visitDate, StringUtils.hasText(remark) ? remark : null);
+                args.toArray());
         boolean kept = ensureFavorite(username, propertyType, aptSeq);
         Map<String, Object> saved = getReview(username, aptSeq);
         saved.put("favorite_added", kept);
@@ -1008,17 +1086,24 @@ public class MemberService {
     /**
      * 돌려줄 칸. <b>평균은 DB 가 낸다</b> — 화면 두 곳(단지 상세·비교 창)이 같은 식을
      * 따로 쓰면 언젠가 어긋난다. 안 매긴 항목은 빼고 나눈다(null 은 평균에서 제외된다).
+     *
+     * <p><b>칸 목록으로 만든다</b>(2026-12-02) — 주차 컬럼이 없는 DB 에서도 같은 코드가 돌고,
+     * 항목을 또 늘릴 때 평균 식을 손으로 고치다 빠뜨리는 일이 없다.
      */
     private String reviewColumns() {
+        java.util.List<String> columns = reviewScoreColumns();
+        StringBuilder picked = new StringBuilder();
+        StringBuilder sum = new StringBuilder();
+        StringBuilder cnt = new StringBuilder();
+        for (String key : columns) {
+            picked.append(" v.").append(key).append(",");
+            sum.append(" + coalesce(v.").append(key).append(", 0)");
+            cnt.append(" + (case when v.").append(key).append(" is null then 0 else 1 end)");
+        }
         return "v.apt_seq, v.property_type,"
-                + " v.score_traffic, v.score_school, v.score_quiet, v.score_manage,"
+                + picked
                 + " to_char(v.visit_date, 'YYYY-MM-DD') as visit_date, v.remark,"
-                + " round(((coalesce(v.score_traffic, 0) + coalesce(v.score_school, 0)"
-                + "        + coalesce(v.score_quiet, 0) + coalesce(v.score_manage, 0))::numeric)"
-                + "       / nullif((case when v.score_traffic is null then 0 else 1 end)"
-                + "              + (case when v.score_school  is null then 0 else 1 end)"
-                + "              + (case when v.score_quiet   is null then 0 else 1 end)"
-                + "              + (case when v.score_manage  is null then 0 else 1 end), 0), 1) as score_avg,"
+                + " round(((0" + sum + ")::numeric) / nullif(0" + cnt + ", 0), 1) as score_avg,"
                 + " to_char(v.update_at, 'YYYY-MM-DD HH24:MI:SS') as update_at,"
                 + " true as saved";
     }
@@ -1147,8 +1232,10 @@ public class MemberService {
             // 표가 없으면 빈 목록이다 — 여기서 오류를 내면 임장 기록 전체가 안 열린다
             return new ArrayList<>();
         }
+        // 설명 칸이 없는 DB 에서도 같은 코드가 돌아야 한다 — 없으면 빈 값으로 채워 보낸다
+        String caption = reviewExtraColumnsReady() ? "caption" : "null as caption";
         return jdbc().queryForList(
-                "select file_id, kind, file_name, mime_type, file_size,"
+                "select file_id, kind, file_name, mime_type, file_size, " + caption + ","
                         + "       to_char(reg_date, 'YYYY-MM-DD HH24:MI:SS') as reg_date"
                         + "  from member.estate_review_file"
                         + " where username = ? and apt_seq = ? and use_yn = 'y'"
@@ -1171,6 +1258,32 @@ public class MemberService {
             throw new EstateController.NotFoundException("NO_FILE", "첨부를 찾을 수 없습니다.");
         }
         return rows.get(0);
+    }
+
+    /** 첨부 한 줄 설명. 사진이 여러 장 쌓이면 "이게 어디였지" 가 되어 한 줄이 필요하다. */
+    private static final int CAPTION_MAX = 200;
+
+    public Map<String, Object> setReviewFileCaption(
+            String username, String aptSeq, long fileId, String caption) {
+        requireReviewFile();
+        if (!reviewExtraColumnsReady()) {
+            throw new EstateController.NotReadyException(
+                    "NO_CAPTION_COLUMN",
+                    "사진 설명이 아직 준비되지 않았습니다(첨부 표에 칸을 더해야 합니다).");
+        }
+        String trimmed = caption == null ? "" : caption.trim();
+        if (trimmed.length() > CAPTION_MAX) {
+            throw new EstateController.BadRequestException(
+                    "CAPTION_TOO_LONG", "사진 설명은 " + CAPTION_MAX + "자까지 쓸 수 있습니다.");
+        }
+        int changed = jdbc().update(
+                "update member.estate_review_file set caption = ?"
+                        + " where file_id = ? and username = ? and apt_seq = ? and use_yn = 'y'",
+                StringUtils.hasText(trimmed) ? trimmed : null, fileId, username, aptSeq);
+        if (changed == 0) {
+            throw new EstateController.NotFoundException("NO_FILE", "첨부를 찾을 수 없습니다.");
+        }
+        return Map.of("file_id", fileId, "caption", trimmed);
     }
 
     /** 지우기는 소프트 삭제다(내업 사진과 같은 규칙). */

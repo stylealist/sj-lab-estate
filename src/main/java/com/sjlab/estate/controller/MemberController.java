@@ -307,6 +307,17 @@ public class MemberController {
                 .body(content);
     }
 
+    /** 첨부 한 줄 설명. 비워 저장하면 지운다(메모와 같은 규칙). */
+    @PutMapping("/reviews/{aptSeq}/files/{fileId}")
+    public Map<String, Object> setReviewFileCaption(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String auth,
+            @PathVariable String aptSeq,
+            @PathVariable long fileId,
+            @RequestBody(required = false) Map<String, Object> body) {
+        return memberService.setReviewFileCaption(
+                authClient.requireUsername(auth), aptSeq, fileId, text(body, "caption", ""));
+    }
+
     @DeleteMapping("/reviews/{aptSeq}/files/{fileId}")
     public Map<String, Object> deleteReviewFile(
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String auth,
