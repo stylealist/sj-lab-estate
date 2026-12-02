@@ -627,7 +627,22 @@
             from estate.apt_complex c
             where c.geom is not null
               and ST_Intersects(c.geom, ST_MakeEnvelope(#{minX}, #{minY}, #{maxX}, #{maxY}, 3857))
-            order by c.trade_count + c.rent_count desc
+            <!--
+              **내가 담아 둔 단지를 먼저 고른다**(2026-12-02 사용자 요청). 속도 때문에 상한을
+              두고 거래가 많은 순으로 자르는데, 빽빽한 동네에서는 **관심·목표가·메모·임장을
+              남긴 단지가 그대로 잘려 나갔다** — 내가 표시해 둔 것이 지도에서 사라지는 셈이다.
+
+              `keys` 는 화면이 보내는 내 단지 목록이다(로그인하지 않았으면 비어 있고, 그때는
+              이 줄이 아예 끼지 않아 종전과 같은 질의가 된다). 상한(300~500)이 한 사람의
+              표시 개수(관심 200 + 메모·임장)보다 크므로 **먼저 고르면 반드시 들어온다.**
+            -->
+            order by
+            <if test="keys != null and keys.size() > 0">
+                case when c.apt_seq in
+                <foreach collection="keys" item="k" open="(" separator="," close=")">#{k}</foreach>
+                then 0 else 1 end,
+            </if>
+                c.trade_count + c.rent_count desc
             limit #{limit}
         ),
         <!--

@@ -189,24 +189,50 @@ public class EstateController {
      * <b>빈 목록 + `coordinates_ready:false`</b> 로 답한다 — 화면이 "핀 없음"과 "준비 전"을
      * 구분해 안내할 수 있어야 한다. 오류로 답하면 지도 전체가 깨진 것처럼 보인다.
      */
+    /** 쉼표로 이어 온 단지 키를 쪼갠다. 빈 값이면 빈 목록 — 서비스가 조건을 끼지 않는다. */
+    private static java.util.List<String> splitKeys(String keys) {
+        if (keys == null || keys.isBlank()) {
+            return java.util.List.of();
+        }
+        java.util.List<String> list = new java.util.ArrayList<>();
+        for (String part : keys.split(",")) {
+            String trimmed = part.trim();
+            if (!trimmed.isEmpty()) {
+                list.add(trimmed);
+            }
+        }
+        return list;
+    }
+
     @GetMapping(value = "/{propertyType}/map/complexes", produces = "application/json")
     public ResponseEntity<String> mapComplexes(
             @PathVariable String propertyType,
             @RequestParam String bbox,
             @RequestParam(required = false) Integer fromYm,
             @RequestParam(required = false) Integer toYm,
-            @RequestParam(required = false) Integer limit) {
+            @RequestParam(required = false) Integer limit,
+            /*
+              내가 담아 둔 단지(쉼표로 이어 보낸다). **먼저 고른다** — 상한 때문에 거래가 많은
+              순으로 자르면 빽빽한 동네에서 관심·목표가·메모·임장을 남긴 단지가 잘려 나갔다.
+              로그인하지 않았으면 비어 있고, 그때는 종전과 똑같이 동작한다.
+            */
+            @RequestParam(required = false) String keys) {
         checkPropertyType(propertyType);
         checkYm(fromYm, "fromYm");
         checkYm(toYm, "toYm");
 
         double[] box = parseBbox(bbox);
         String geojson = estateService.getMapComplexPins(
-                box[0], box[1], box[2], box[3], fromYm, toYm, limit == null ? 300 : limit);
+                box[0], box[1], box[2], box[3], fromYm, toYm, limit == null ? 300 : limit,
+                splitKeys(keys));
 
-        // 지도를 움직이는 동안 같은 영역을 다시 부르는 일이 잦다 — 짧게 들고 있게 한다.
+        /*
+          **내 단지 목록이 실리면 공용 캐시에 담지 않는다**(`private`). 사람마다 결과가 다른데
+          `public` 으로 두면 중간 서버가 한 사람의 지도를 다른 사람에게 그대로 내준다.
+        */
         return ResponseEntity.ok()
-                .header("Cache-Control", "public, max-age=60")
+                .header("Cache-Control",
+                        (keys == null || keys.isBlank() ? "public" : "private") + ", max-age=60")
                 .body(geojson);
     }
 

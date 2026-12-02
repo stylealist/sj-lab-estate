@@ -822,16 +822,27 @@ public class EstateService {
      * 같이 내려 화면에 "44,581개 중 0개" 처럼 보여 준다.
      */
     public String getMapComplexPins(
-            double minX, double minY, double maxX, double maxY, Integer fromYm, Integer toYm, int limit) {
+            double minX, double minY, double maxX, double maxY, Integer fromYm, Integer toYm, int limit,
+            java.util.List<String> keys) {
         int capped = Math.max(1, Math.min(limit, PIN_LIMIT_MAX));
+        /*
+          내 단지 목록은 **정리해서** 쓴다 — 중복을 지우고 개수를 막는다. 화면이 보내는 값이라
+          길이를 믿을 수 없고, 질의의 `in (...)` 이 끝없이 길어지면 계획이 나빠진다.
+        */
+        java.util.List<String> marked = normalizeKeys(keys);
         if (!complexTableReady()) {
             return "{\"type\":\"FeatureCollection\",\"features\":[],\"coordinates_ready\":false,"
                     + "\"reason\":\"NO_TABLE\",\"message\":\"단지 좌표 표가 아직 만들어지지 않았습니다.\"}";
         }
 
         // bbox 는 화면이 1km 격자로 끊어 보내므로 그대로 키로 써도 같은 영역이 같은 키가 된다.
+        /*
+          **캐시 키에 내 단지 목록도 넣는다.** 넣지 않으면 먼저 담긴 사람의 결과가 다른 사람에게
+          그대로 나간다(이 조회는 로그인 없이도 부를 수 있다). 목록 자체는 길어서 해시로 줄인다.
+        */
         String cacheKey = Math.round(minX) + "," + Math.round(minY) + "," + Math.round(maxX) + ","
-                + Math.round(maxY) + ":" + fromYm + "-" + toYm + ":" + capped;
+                + Math.round(maxY) + ":" + fromYm + "-" + toYm + ":" + capped
+                + (marked.isEmpty() ? "" : ":m" + marked.hashCode());
         CachedJson cachedPins = pinJsonCache.get(cacheKey);
         if (cachedPins != null && cachedPins.fresh(PIN_JSON_TTL_MS)) {
             return cachedPins.json;
@@ -845,7 +856,7 @@ public class EstateService {
         // 단지 381개에 400ms 였다(DB 쿼리 자체는 62ms). 받은 문자열에 머리말만 붙인다.
         String features = geocoded == 0
                 ? "[]"
-                : mapper().selectComplexPins(minX, minY, maxX, maxY, fromYm, toYm, capped);
+                : mapper().selectComplexPins(minX, minY, maxX, maxY, fromYm, toYm, capped, marked);
         if (features == null || features.isBlank()) {
             features = "[]";
         }
@@ -863,6 +874,30 @@ public class EstateService {
             pinJsonCache.put(cacheKey, new CachedJson(json));
         }
         return json;
+    }
+
+    /** 단지 키 상한 — 한 사람의 관심(200) + 메모·임장을 담고도 남는다. */
+    private static final int PIN_MARK_MAX = 400;
+
+    /** 빈 값·중복을 걸러 내고 개수를 막는다. 순서를 고정해야 캐시 키가 흔들리지 않는다. */
+    private java.util.List<String> normalizeKeys(java.util.List<String> keys) {
+        if (keys == null || keys.isEmpty()) {
+            return java.util.List.of();
+        }
+        java.util.TreeSet<String> set = new java.util.TreeSet<>();
+        for (String key : keys) {
+            if (key == null) {
+                continue;
+            }
+            String trimmed = key.trim();
+            if (!trimmed.isEmpty() && trimmed.length() <= 20) {
+                set.add(trimmed);
+            }
+            if (set.size() >= PIN_MARK_MAX) {
+                break;
+            }
+        }
+        return new java.util.ArrayList<>(set);
     }
 
     /** 좌표 진행률. 1분 안에 다시 물으면 들고 있던 값을 준다. */

@@ -164,7 +164,9 @@ public interface EstateMapper {
             @Param("maxY") double maxY,
             @Param("fromYm") Integer fromYm,
             @Param("toYm") Integer toYm,
-            @Param("limit") int limit);
+            @Param("limit") int limit,
+            /** 내가 담아 둔 단지 — 먼저 고른다. 비어 있으면 조건이 끼지 않는다. */
+            @Param("keys") java.util.List<String> keys);
 
     // ── 단지(아파트) 단위 ────────────────────────────────────────────────
     // 단지 키는 apt_seq 이고 앞 5자리가 시군구 코드다. **인덱스가 없어 sgg_cd 를 반드시 함께**
