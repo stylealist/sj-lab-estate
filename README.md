@@ -26,6 +26,7 @@ sj-lab-estate-web → sj-lab-apigateway(/estate/**) → sj-lab-estate → Postgr
 | `GET /estate/{종류}/trade` | 매매 거래 목록(최근 계약일 순, 단지명 부분 검색) |
 | `GET /estate/{종류}/trade/ranking` | 기간 내 시군구 평균 매매가 순위 |
 | `GET /estate/{종류}/complexes?sggCd=&umdNm=&q=` | 지역 안의 단지 목록(거래 많은 순, 단지명 검색) |
+| `GET /estate/{종류}/complexes/search?q=&limit=` | 전국 단지 찾기 — **이름·지번·도로명 주소**(메모리 색인) |
 | `GET /estate/{종류}/complexes/{aptSeq}` | 단지 기본 정보 + **평형별 요약**(건수·평균·최근 거래) |
 | `GET /estate/{종류}/complexes/{aptSeq}/monthly` | 단지(평형) 월별 매매 추세 |
 | `GET /estate/{종류}/complexes/{aptSeq}/rent/monthly` | 단지(평형) 월별 전월세 |

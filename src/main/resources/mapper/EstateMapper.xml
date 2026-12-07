@@ -1179,6 +1179,14 @@
                coalesce(g.sgg_nm, c.sgg_cd) as sgg_nm,
                c.umd_nm,
                c.jibun,
+               <!--
+                 **주소로도 찾게 하려고 도로명을 함께 읽는다**(2026-12-04).
+                 번호는 "00310" 처럼 0 으로 채워져 있어 쓰는 쪽(서비스)에서 다듬는다.
+                 44,616개 중 도로명이 있는 것이 44,544개다.
+               -->
+               c.road_nm,
+               c.road_nm_bonbun,
+               c.road_nm_bubun,
                c.build_year,
                c.lon,
                c.lat,

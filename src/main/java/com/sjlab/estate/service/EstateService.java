@@ -996,6 +996,27 @@ public class EstateService {
     // 단지 키 apt_seq 의 앞 5자리가 시군구 코드다. 인덱스가 없는 컬럼이라 **시군구 조건을 함께**
     // 걸어야 그 시군구만 읽는다(실측 134ms). 그 조립을 여기서 한 곳으로 모은다.
 
+    /**
+     * 시군구 코드 → 이름. **이미 받아 둔 지역 목록에서만** 찾는다.
+     *
+     * <p>없으면 null 을 돌려주고 <b>불러오지 않는다</b> — 지역 목록을 처음 만드는 데 5초가
+     * 걸리는데, 그것을 단지 상세 요청이 기다리게 하면 안 된다. 지역 목록은 기동 직후 예열되므로
+     * 평소에는 늘 들어 있다.
+     */
+    private String sggNameOf(String sggCd) {
+        List<Map<String, Object>> cached = cachedRegions;
+        if (cached == null || sggCd == null) {
+            return null;
+        }
+        for (Map<String, Object> row : cached) {
+            if (sggCd.equals(String.valueOf(row.get("sgg_cd")))) {
+                Object nm = row.get("sgg_nm");
+                return nm == null ? null : String.valueOf(nm);
+            }
+        }
+        return null;
+    }
+
     /** apt_seq(예: 11680-218) 앞 5자리 = 시군구 코드. */
     private String sggCdOf(String aptSeq) {
         if (aptSeq == null || aptSeq.length() < 5) {
@@ -1038,6 +1059,15 @@ public class EstateService {
         private final String sggNm;
         private final String umdNm;
         private final String jibun;
+        /*
+          **주소로도 찾을 수 있게 두 가지를 만들어 둔다**(2026-12-04 사용자 요청).
+          "대치동 316"(지번)과 "삼성로 212"(도로명)다. 찾을 때 쓰는 값은 시군구 이름까지 붙인
+          것이라 "강남구 대치동" 으로도 걸린다.
+        */
+        private final String addressJibun;
+        private final String addressRoad;
+        private final String jibunKey;
+        private final String roadKey;
         private final Integer buildYear;
         private final Double lon;
         private final Double lat;
@@ -1053,6 +1083,11 @@ public class EstateService {
             this.sggNm = str(row.get("sgg_nm"));
             this.umdNm = str(row.get("umd_nm"));
             this.jibun = str(row.get("jibun"));
+            this.addressJibun = joinWords(this.umdNm, this.jibun);
+            this.addressRoad = joinWords(str(row.get("road_nm")),
+                    roadNumber(str(row.get("road_nm_bonbun")), str(row.get("road_nm_bubun"))));
+            this.jibunKey = normalizeName(joinWords(this.sggNm, this.addressJibun));
+            this.roadKey = normalizeName(joinWords(this.sggNm, this.addressRoad));
             this.buildYear = intOrNull(row.get("build_year"));
             this.lon = dblOrNull(row.get("lon"));
             this.lat = dblOrNull(row.get("lat"));
@@ -1072,6 +1107,46 @@ public class EstateService {
 
         private boolean hasCoords() { return lon != null && lat != null; }
 
+        /** 빈 토막을 버리고 사이에 한 칸씩 둔다. */
+        private static String joinWords(String... parts) {
+            StringBuilder sb = new StringBuilder();
+            for (String p : parts) {
+                if (p == null || p.isBlank()) {
+                    continue;
+                }
+                if (sb.length() > 0) {
+                    sb.append(' ');
+                }
+                sb.append(p.trim());
+            }
+            return sb.length() == 0 ? null : sb.toString();
+        }
+
+        /**
+         * 도로명 번호를 사람이 읽는 꼴로. 원천은 0 으로 채워져 있다("00310" · 부번 "00000").
+         *
+         * <p>"00310","00000" → "310" · "00310","00005" → "310-5" · 본번이 없으면 null.
+         */
+        private static String roadNumber(String bonbun, String bubun) {
+            Integer main = digits(bonbun);
+            if (main == null || main == 0) {
+                return null;
+            }
+            Integer sub = digits(bubun);
+            return (sub == null || sub == 0) ? String.valueOf(main) : main + "-" + sub;
+        }
+
+        private static Integer digits(String s) {
+            if (s == null || s.isBlank()) {
+                return null;
+            }
+            try {
+                return Integer.valueOf(s.trim());
+            } catch (NumberFormatException e) {
+                return null;
+            }
+        }
+
         /** 응답 한 줄. **키는 DB 컬럼명 그대로** 둔다(이 서비스의 규칙). */
         private Map<String, Object> toRow() {
             Map<String, Object> m = new java.util.LinkedHashMap<>();
@@ -1081,6 +1156,9 @@ public class EstateService {
             m.put("sgg_nm", sggNm);
             m.put("umd_nm", umdNm);
             m.put("jibun", jibun);
+            // 주소로 찾았을 때 화면이 **어느 주소에 걸렸는지** 보여 줄 수 있게 함께 담는다
+            m.put("address_jibun", addressJibun);
+            m.put("address_road", addressRoad);
             m.put("build_year", buildYear);
             m.put("lon", lon);
             m.put("lat", lat);
@@ -1130,13 +1208,13 @@ public class EstateService {
         List<ComplexEntry> index = complexIndex();
         List<ComplexEntry> hits = new ArrayList<>();
         for (ComplexEntry e : index) {
-            if (e.normalized.contains(q)) {
+            if (matchRank(e, q) < NO_MATCH) {
                 hits.add(e);
             }
         }
         hits.sort((a, b) -> {
-            int ra = rank(a.normalized, q);
-            int rb = rank(b.normalized, q);
+            int ra = matchRank(a, q);
+            int rb = matchRank(b, q);
             if (ra != rb) {
                 return Integer.compare(ra, rb);
             }
@@ -1151,17 +1229,43 @@ public class EstateService {
 
         List<Map<String, Object>> out = new ArrayList<>(Math.min(size, hits.size()));
         for (int i = 0; i < hits.size() && out.size() < size; i++) {
-            out.add(hits.get(i).toRow());
+            ComplexEntry e = hits.get(i);
+            Map<String, Object> row = e.toRow();
+            // 이름으로 걸렸는지 주소로 걸렸는지 — 화면이 주소를 앞세울지 정하는 데 쓴다
+            row.put("matched_by", matchRank(e, q) <= 2 ? "name" : "address");
+            out.add(row);
         }
         return out;
     }
 
-    /** 0 = 정확히 같음, 1 = 그 글자로 시작, 2 = 안에 포함. */
-    private static int rank(String name, String q) {
-        if (name.equals(q)) {
-            return 0;
+    /** 어디에도 걸리지 않음. 이 값보다 작아야 결과에 담는다. */
+    private static final int NO_MATCH = 9;
+
+    /**
+     * 얼마나 잘 맞는지 — 작을수록 먼저 나온다.
+     *
+     * <p><b>이름이 주소보다 늘 앞이다</b>(2026-12-04). 주소로도 찾게 하면서 섞어 놓았더니
+     * "개포" 를 넣었을 때 개포동에 있는 단지 수백 개가 <b>개포주공1단지보다 위에</b> 떴다.
+     * 찾는 사람이 이름을 넣었는지 주소를 넣었는지는 알 수 없으므로, 이름에 걸린 것을 먼저
+     * 보여 주고 주소에 걸린 것을 뒤에 붙인다.
+     *
+     * <p>0~2 = 이름(정확히 같음 · 그 글자로 시작 · 안에 포함), 3~4 = 지번 주소,
+     * 5~6 = 도로명 주소.
+     */
+    private static int matchRank(ComplexEntry e, String q) {
+        if (e.normalized.contains(q)) {
+            if (e.normalized.equals(q)) {
+                return 0;
+            }
+            return e.normalized.startsWith(q) ? 1 : 2;
         }
-        return name.startsWith(q) ? 1 : 2;
+        if (e.jibunKey != null && e.jibunKey.contains(q)) {
+            return e.jibunKey.startsWith(q) ? 3 : 4;
+        }
+        if (e.roadKey != null && e.roadKey.contains(q)) {
+            return e.roadKey.startsWith(q) ? 5 : 6;
+        }
+        return NO_MATCH;
     }
 
     /**
@@ -1246,6 +1350,13 @@ public class EstateService {
             }
         }
         Map<String, Object> result = new LinkedHashMap<>(summary);
+        /*
+          **시군구 이름을 함께 담는다**(2026-12-04). 상세 화면은 읍면동까지만 알고 있어
+          임장 보고서에 "반포동 20-43" 처럼 **시군구가 빠진 주소**가 찍혔다. 질의를 늘리지
+          않고 이미 메모리에 있는 지역 목록에서 찾아 붙인다(없으면 비워 둔다).
+        */
+        result.put("sgg_cd", sggCd);
+        result.put("sgg_nm", sggNameOf(sggCd));
         result.put("trade_available", tradeAvailable);
         result.put(
                 "areas",
