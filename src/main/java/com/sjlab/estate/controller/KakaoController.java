@@ -90,6 +90,21 @@ public class KakaoController {
         return kakaoService.setEnabled(authClient.requireUsername(auth), enabled);
     }
 
+    /**
+     * 관심 단지의 <b>새 거래</b>도 받을지 켜고 끈다(2026-12-08).
+     *
+     * <p>목표가 알림(`/enabled`)과 따로다 — 목표가 도달은 드물지만 새 거래는 흔해, 한 스위치로
+     * 묶으면 "목표가만 받고 싶다" 를 고를 수 없다.
+     */
+    @PutMapping("/new-deal")
+    public Map<String, Object> setNewDeal(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String auth,
+            @RequestBody(required = false) Map<String, Object> body) {
+        Object value = body == null ? null : body.get("enabled");
+        boolean on = value == null || Boolean.parseBoolean(String.valueOf(value));
+        return kakaoService.setNewDeal(authClient.requireUsername(auth), on);
+    }
+
     /** 테스트 메시지 한 통 — 연결 직후 사용자가 스스로 확인하는 길이다. */
     @PostMapping("/test")
     public Map<String, Object> test(

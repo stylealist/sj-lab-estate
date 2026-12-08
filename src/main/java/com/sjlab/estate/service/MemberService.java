@@ -55,6 +55,13 @@ public class MemberService {
     private volatile boolean noticeReady = false;
     private volatile long noticeProbedAt = 0L;
 
+    /**
+     * 새 거래 카카오톡 알림의 컬럼 2개(2026-12-08). 또 따로 확인한다 — 스크립트가 다르고,
+     * <b>목표가 알림만 쓰고 이것은 안 쓰는 상태가 정상</b>이다.
+     */
+    private volatile boolean newDealReady = false;
+    private volatile long newDealProbedAt = 0L;
+
     /** 임장 체크리스트 표. 표가 하나 더 느는 기능이라 역시 따로 확인한다. */
     private volatile boolean reviewReady = false;
     private volatile long reviewProbedAt = 0L;
@@ -759,6 +766,128 @@ public class MemberService {
                 "update member.estate_favorite set target_notified_ymd = ?"
                         + " where username = ? and apt_seq = ?",
                 previousYmd, username, aptSeq);
+    }
+
+    /**
+     * <b>아직 알리지 않은 "새 거래"</b>를 모아 온다 — 새 거래 카카오톡 알림이 쓴다(2026-12-08).
+     *
+     * <p>목표가 알림과 다른 점은 하나다. 목표가는 <b>조건을 만족하는 거래</b>를 찾지만, 이것은
+     * <b>마지막으로 알린 뒤에 올라온 거래</b>를 찾는다. 그래서 세 가지로 좁힌다.
+     * ① 카카오를 연결하고 <b>새 거래 알림까지 켠 사람</b>만(`notify_new_deal`)
+     * ② 그 사람의 관심 단지만 ③ 기준일보다 뒤의 거래만.
+     *
+     * <p><b>기준일은 `greatest(deal_notified_ymd, seen_deal_ymd)` 다.</b> 담은(또는 마지막으로
+     * 열어 본) 시점보다 뒤여야 하고, 이미 알린 것보다도 뒤여야 한다. 둘 중 하나만 보면
+     * 켜자마자 과거 거래가 쏟아지거나(seen 만 볼 때) 같은 거래를 또 보낸다(notified 만 볼 때).
+     *
+     * <p>매매·전월세를 <b>둘 다</b> 본다(화면 배지와 같은 기준). 둘 중 <b>더 최근</b> 거래
+     * 하나만 알린다 — 한 단지에서 같은 날 열 건이 올라와도 쪽지는 한 줄이다.
+     *
+     * <p>금액·평형·계약일은 <b>배열 하나의 max</b> 로 함께 꺼낸다. 따로 집계하면 금액은 A 거래,
+     * 날짜는 B 거래가 되어 <b>한 줄에 서로 다른 거래의 숫자</b>가 적힌다(목표가와 같은 함정).
+     */
+    public List<Map<String, Object>> listPendingDealAlerts(int limit) {
+        if (!newDealColumnsReady()) {
+            return List.of();
+        }
+        String sql =
+                "select * from ("
+                        + "select f.username, f.apt_seq,"
+                        + "       coalesce(f.apt_nm, c.apt_nm) as apt_nm,"
+                        + "       coalesce(f.umd_nm, c.umd_nm) as umd_nm,"
+                        + "       greatest(coalesce(f.deal_notified_ymd, 0),"
+                        + "                coalesce(f.seen_deal_ymd, 0)) as base_ymd,"
+                        + "       coalesce((t.latest)[1], 0) as trade_ymd,"
+                        + "       (t.latest)[2] as trade_amount,"
+                        + "       (t.latest)[3] as trade_pyeong,"
+                        + "       coalesce((r.latest)[1], 0) as rent_ymd,"
+                        + "       (r.latest)[2] as rent_amount,"
+                        + "       (r.latest)[3] as rent_pyeong,"
+                        + "       (r.latest)[4] as rent_monthly"
+                        + "  from member.estate_favorite f"
+                        + "  join member.estate_kakao k"
+                        + "    on k.username = f.username and k.enabled and k.notify_new_deal"
+                        + "  left join estate.apt_complex c on c.apt_seq = f.apt_seq"
+                        + "  left join lateral ("
+                        + "       select max(array[(x.deal_year * 10000 + x.deal_month * 100"
+                        + "                         + x.deal_day)::numeric, x.deal_amount::numeric,"
+                        + "                        round(x.exclu_use_ar / 3.3058 / 0.75)]) as latest"
+                        + "         from estate.apt_trade x"
+                        + "        where x.sgg_cd = coalesce(f.sgg_cd, left(f.apt_seq, 5))"
+                        + "          and x.apt_seq = f.apt_seq) t on true"
+                        + "  left join lateral ("
+                        + "       select max(array[(x.deal_year * 10000 + x.deal_month * 100"
+                        + "                         + x.deal_day)::numeric, x.deposit::numeric,"
+                        + "                        round(x.exclu_use_ar / 3.3058 / 0.75),"
+                        + "                        x.monthly_rent::numeric]) as latest"
+                        + "         from estate.apt_rent x"
+                        + "        where x.sgg_cd = coalesce(f.sgg_cd, left(f.apt_seq, 5))"
+                        + "          and x.apt_seq = f.apt_seq) r on true) q"
+                        + " where greatest(q.trade_ymd, q.rent_ymd) > q.base_ymd"
+                        // 사람끼리 묶어 한 통으로 보내므로 같은 사람의 줄이 붙어 나와야 한다.
+                        + " order by q.username, greatest(q.trade_ymd, q.rent_ymd) desc"
+                        + " limit " + Math.max(1, limit);
+        return jdbc().queryForList(sql);
+    }
+
+    /**
+     * "이 새 거래는 내가 알린다" 고 <b>먼저 적어 두고</b> 보낸다(목표가와 같은 규칙).
+     *
+     * <p>적히지 않으면 이미 다른 쪽이 가져간 것이라 보내지 않는다.
+     */
+    public boolean claimDealNotice(String username, String aptSeq, long dealYmd) {
+        int changed = jdbc().update(
+                "update member.estate_favorite"
+                        + "    set deal_notified_ymd = ?"
+                        + "  where username = ? and apt_seq = ?"
+                        + "    and coalesce(deal_notified_ymd, 0) < ?",
+                dealYmd, username, aptSeq, dealYmd);
+        return changed > 0;
+    }
+
+    /** 보내기가 실패했을 때 표식을 되돌린다 — 다음 감시 때 다시 시도한다. */
+    public void releaseDealNotice(String username, String aptSeq, long previousYmd) {
+        jdbc().update(
+                "update member.estate_favorite set deal_notified_ymd = ?"
+                        + " where username = ? and apt_seq = ?",
+                previousYmd <= 0 ? null : previousYmd, username, aptSeq);
+    }
+
+    /**
+     * 새 거래 알림 컬럼 2개가 <b>둘 다</b> 있는지(`estate_member_new_deal.sql` 을 실행했는지).
+     *
+     * <p>하나만 있는 상태로 질의하면 <b>오류</b>다 — 그래서 둘을 함께 센다(임장 점수 칸에서
+     * 세운 규칙과 같다).
+     */
+    public boolean newDealColumnsReady() {
+        if (newDealReady) {
+            return true;
+        }
+        if (!tablesReady()) {
+            return false;
+        }
+        if (System.currentTimeMillis() - newDealProbedAt < PROBE_TTL_MS) {
+            return false;
+        }
+        newDealProbedAt = System.currentTimeMillis();
+        JdbcTemplate jdbcTemplate = jdbcProvider.getIfAvailable();
+        if (jdbcTemplate == null) {
+            return false;
+        }
+        try {
+            Integer found = jdbcTemplate.queryForObject(
+                    "select count(*) from information_schema.columns"
+                            + " where (table_schema = 'member' and table_name = 'estate_favorite'"
+                            + "        and column_name = 'deal_notified_ymd')"
+                            + "    or (table_schema = 'member' and table_name = 'estate_kakao'"
+                            + "        and column_name = 'notify_new_deal')",
+                    Integer.class);
+            newDealReady = found != null && found == 2;
+        } catch (RuntimeException e) {
+            log.info("새 거래 알림 컬럼 확인 실패: {}", e.getClass().getSimpleName());
+            newDealReady = false;
+        }
+        return newDealReady;
     }
 
     /** `target_notified_ymd` 컬럼이 있는지(카카오 스크립트를 실행했는지). */

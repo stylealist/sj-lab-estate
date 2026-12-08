@@ -457,6 +457,7 @@ name, info, lon, lat}]}`.
 | `GET /member/kakao/authorize-url?redirectUri=` | 카카오 동의 화면 주소(서버가 만든다) |
 | `PUT`·`DELETE /member/kakao/link` | 동의 화면이 준 `code` 로 연결 · 연결 끊기 |
 | `PUT /member/kakao/enabled` · `POST /member/kakao/test` | 보내기만 켜고 끄기 · 시험 발송 |
+| `PUT /member/kakao/new-deal` | **새 거래도 받을지** 켜고 끄기(2026-12-08, 기본 꺼짐) |
 
 - **"나에게 보내기" 입니다**(알림톡이 아닙니다). 알림톡은 사업자등록증·비즈니스 채널·공식
   딜러사 계약·템플릿 사전 심사가 필요하고 건당 비용도 듭니다. 이 방식은 **등록·심사·비용이
@@ -478,6 +479,32 @@ name, info, lon, lat}]}`.
 - `redirect_uri` 는 **카카오 개발자 화면에 등록한 것과 한 글자도 달라서는 안 됩니다.** 화면이
   자기가 쓴 값을 그대로 함께 보내고 서버가 토큰 교환에 다시 씁니다
   (로컬 `http://localhost:4200/` · 운영 `https://sj-lab.co.kr/estate/`).
+
+#### 새 거래도 카카오톡으로 (2026-12-08)
+
+관심 단지에 **새 거래가 올라오면** 카카오톡으로 알린다. 종전에는 목표가 도달만 보냈고
+새 거래는 **들어와야 보이는 배지**였다. 경로는 `PUT /member/kakao/new-deal {enabled}`.
+
+- **목표가 스위치(`enabled`)와 따로 둔다**(`estate_kakao.notify_new_deal`, **기본 꺼짐**).
+  목표가 도달은 드물지만 **새 거래는 흔하다** — 하나로 묶으면 목표가만 받던 사람이 갑자기
+  날마다 쪽지를 받고, "목표가만 받고 싶다" 를 고를 수도 없다.
+- **사람별로 묶어 한 통**이다(`DIGEST_MAX` 5곳, 넘으면 "외 N곳"). 단지마다 보내면 담아 둔
+  단지가 다섯 곳일 때 쪽지가 다섯 통 온다. 자른 단지는 **적어 두지 않아 다음 감시 때 잡힌다.**
+- **묶어 보내도 "먼저 적고 보낸다" 는 그대로다.** 한 통에 들어가는 단지를 모두 먼저 적고
+  (`claimDealNotice`), 실패하면 **전부** 되돌린다 — 일부만 되돌리면 되돌리지 못한 단지는
+  영영 알리지 못한다.
+- **기준일은 `greatest(deal_notified_ymd, seen_deal_ymd)`** 다. 둘 중 하나만 보면 켜자마자
+  과거 거래가 쏟아지거나(seen 만) 같은 거래를 또 보낸다(notified 만).
+  **`seen_deal_ymd` 를 알림 기록으로 돌려쓰지 말 것** — 보내는 순간 화면 배지가 꺼져
+  "알림은 왔는데 사이트에는 표시가 없는" 상태가 된다.
+- 매매·전월세를 **둘 다** 보고 **더 최근 한 건만** 적는다(화면 배지와 같은 기준). 월세는
+  **"보증금/월세"** 로 붙여 적는다 — 보증금만 적으면 월세 거래가 싸 보인다.
+- **컬럼 2개가 둘 다 있어야 켜진다**(`estate_favorite.deal_notified_ymd` ·
+  `estate_kakao.notify_new_deal`, 스크립트 `sj-lab/db/estate/estate_member_new_deal.sql`,
+  **미실행**). 없으면 `GET /member/kakao/status` 가 `new_deal_ready:false` 로 답하고
+  화면이 그 스위치만 숨긴다. **하나만 있는 상태로 질의하면 오류**라 둘을 함께 센다.
+- 쪽지 본문은 `KakaoNotifyService.dealText` 가 만들고 **단위 테스트가 있다**
+  (`KakaoDealTextTest`). 카카오톡은 한 번 가면 취소할 수 없어 "보내 보고 고치기" 가 안 된다.
 
 #### 쓰려는 자리에서 바로 연결시킨다 (2026-11-26)
 

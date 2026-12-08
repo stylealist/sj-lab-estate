@@ -3,6 +3,7 @@ package com.sjlab.estate.kakao;
 import com.sjlab.estate.controller.EstateController;
 import com.sjlab.estate.service.MemberService;
 import java.sql.Timestamp;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -40,6 +41,8 @@ public class KakaoNotifyService {
 
     /** 한 번 돌 때 보낼 상한. 밀려 있어도 한꺼번에 쏟아붓지 않는다. */
     private static final int BATCH_MAX = 50;
+    /** 한 통에 담을 단지 수 상한. 더 많으면 "외 N곳" 으로 적고 나머지는 다음 번에 보낸다. */
+    private static final int DIGEST_MAX = 5;
     /** 연속 실패가 이만큼 쌓이면 스스로 멈춘다(사용자가 카카오 쪽에서 끊은 경우). */
     private static final int FAIL_LIMIT = 5;
     private static final long PROBE_TTL_MS = 60_000L;
@@ -72,6 +75,8 @@ public class KakaoNotifyService {
         boolean ready = configured && tableReady() && memberService.noticeColumnReady();
         result.put("ready", ready);
         result.put("configured", configured);
+        // **새 거래 알림은 따로 켜진다**(컬럼 2개가 있어야 한다). 없으면 화면이 그 스위치만 숨긴다.
+        result.put("new_deal_ready", ready && memberService.newDealColumnsReady());
         if (!configured) {
             result.put("reason", "NOT_CONFIGURED");
             result.put("message", "카카오 앱 키가 설정되지 않아 카카오톡 알림을 쓸 수 없습니다.");
@@ -101,6 +106,7 @@ public class KakaoNotifyService {
                 result.put("last_sent_at", row.get("last_sent_at"));
                 result.put("fail_count", row.get("fail_count"));
                 result.put("last_error", row.get("last_error"));
+                result.put("notify_new_deal", newDealOn(username));
             }
         } else {
             result.put("linked", false);
@@ -197,6 +203,28 @@ public class KakaoNotifyService {
         return Map.of("linked", true, "enabled", enabled);
     }
 
+    /**
+     * 관심 단지의 <b>새 거래</b>도 카카오톡으로 받을지 켜고 끈다(2026-12-08).
+     *
+     * <p>목표가 알림(`enabled`)과 <b>따로</b> 둔다 — 목표가 도달은 드물지만 새 거래는 흔해,
+     * 하나의 스위치로 묶으면 "목표가만 받고 싶다" 가 불가능해진다.
+     */
+    public Map<String, Object> setNewDeal(String username, boolean on) {
+        requireReady();
+        if (!memberService.newDealColumnsReady()) {
+            throw new EstateController.NotReadyException(
+                    "NO_COLUMN", "새 거래 알림 준비가 아직 끝나지 않았습니다. 관리자에게 문의해 주세요.");
+        }
+        int changed = jdbc().update(
+                "update member.estate_kakao set notify_new_deal = ? where username = ?",
+                on, username);
+        if (changed == 0) {
+            throw new EstateController.BadRequestException(
+                    "NOT_LINKED", "카카오톡을 먼저 연결해 주세요.");
+        }
+        return Map.of("linked", true, "notify_new_deal", on);
+    }
+
     /** 잘 연결됐는지 한 통 보내 본다. 연결 직후 사용자가 스스로 확인하는 길이다. */
     public Map<String, Object> sendTest(String username) {
         requireReady();
@@ -256,6 +284,131 @@ public class KakaoNotifyService {
             }
         }
         log.info("목표가 카카오 알림: 대상 {}건 · 보냄 {}건", pending.size(), sent);
+    }
+
+    /**
+     * 관심 단지에 <b>새 거래</b>가 올라왔으면 알린다(2026-12-08).
+     *
+     * <p>목표가 감시와 같은 시각에 돌지만 <b>보내는 방식이 다르다</b>. 목표가는 "이 단지가
+     * 얼마가 됐다" 는 한 건짜리 소식이라 단지마다 한 통이 맞지만, 새 거래는 여러 단지에서
+     * 한꺼번에 생긴다 — 담아 둔 단지가 다섯 곳이면 쪽지가 다섯 통 온다. 그래서
+     * <b>사람별로 묶어 한 통</b>으로 보낸다.
+     *
+     * <p><b>묶어 보내도 "먼저 적고 보낸다" 는 그대로다.</b> 한 통에 들어가는 단지를 모두 먼저
+     * 적어 두고, 보내기가 실패하면 적은 것을 <b>전부</b> 되돌린다 — 일부만 되돌리면 되돌리지
+     * 못한 단지는 영영 알리지 못한다.
+     */
+    @Scheduled(
+            initialDelayString = "${estate.kakao.new-deal-initial-delay-ms:90000}",
+            fixedDelayString = "${estate.kakao.watch-interval-ms:1800000}")
+    public void watchNewDeals() {
+        if (!kakao.isConfigured() || !tableReady()) {
+            return;
+        }
+        List<Map<String, Object>> pending;
+        try {
+            pending = memberService.listPendingDealAlerts(BATCH_MAX);
+        } catch (RuntimeException e) {
+            log.info("새 거래 감시 조회 실패: {}", e.getClass().getSimpleName());
+            return;
+        }
+        if (pending.isEmpty()) {
+            return;
+        }
+
+        // 사람별로 묶는다(질의가 username 순으로 내려준다).
+        Map<String, List<Map<String, Object>>> byUser = new LinkedHashMap<>();
+        for (Map<String, Object> row : pending) {
+            byUser.computeIfAbsent(String.valueOf(row.get("username")), key -> new ArrayList<>())
+                    .add(row);
+        }
+        int sent = 0;
+        for (Map.Entry<String, List<Map<String, Object>>> entry : byUser.entrySet()) {
+            if (sendDealDigest(entry.getKey(), entry.getValue())) {
+                sent++;
+            }
+        }
+        log.info("새 거래 카카오 알림: 사람 {}명 · 단지 {}곳 · 보냄 {}통", byUser.size(), pending.size(), sent);
+    }
+
+    /** 한 사람에게 갈 한 통. 적기 → 보내기 → (실패하면) 전부 되돌리기. */
+    private boolean sendDealDigest(String username, List<Map<String, Object>> rows) {
+        List<Map<String, Object>> claimed = new ArrayList<>();
+        for (Map<String, Object> row : rows) {
+            if (claimed.size() >= DIGEST_MAX) {
+                break;
+            }
+            String aptSeq = String.valueOf(row.get("apt_seq"));
+            long dealYmd = latestYmd(row);
+            if (memberService.claimDealNotice(username, aptSeq, dealYmd)) {
+                claimed.add(row);
+            }
+        }
+        if (claimed.isEmpty()) {
+            return false;
+        }
+        try {
+            kakao.sendMemo(accessTokenFor(username), dealText(claimed, rows.size()), siteUrl, "내 단지 보기");
+            markSent(username);
+            return true;
+        } catch (RuntimeException e) {
+            for (Map<String, Object> row : claimed) {
+                memberService.releaseDealNotice(
+                        username, String.valueOf(row.get("apt_seq")), asLong(row.get("base_ymd")));
+            }
+            if (e instanceof KakaoClient.KakaoException kakaoError) {
+                markFailed(username, kakaoError);
+                log.info("새 거래 알림 실패 {}: {}", username, kakaoError.summary());
+            } else {
+                log.info("새 거래 알림 실패 {}: {}", username, e.getClass().getSimpleName());
+            }
+            return false;
+        }
+    }
+
+    /**
+     * 새 거래 쪽지 본문. <b>단지마다 한 줄</b>이고, 줄에는 이름 · 평형 · 매매/전세 · 금액 ·
+     * 계약일만 적는다.
+     *
+     * <p>묶어서 자른 단지가 있으면 <b>"외 N곳" 을 적는다</b> — 조용히 자르면 "분명 더 있었는데"
+     * 가 된다. 다만 자른 단지는 적어 두지 않았으므로 <b>다음 감시 때 다시 잡힌다</b>.
+     */
+    static String dealText(List<Map<String, Object>> rows, int total) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("🏠 담아 둔 단지에 새 거래\n");
+        for (Map<String, Object> row : rows) {
+            boolean rent = asLong(row.get("rent_ymd")) > asLong(row.get("trade_ymd"));
+            long ymd = latestYmd(row);
+            long amount = asLong(row.get(rent ? "rent_amount" : "trade_amount"));
+            long pyeong = asLong(row.get(rent ? "rent_pyeong" : "trade_pyeong"));
+            long monthly = rent ? asLong(row.get("rent_monthly")) : 0L;
+
+            String name = text(row.get("apt_nm"));
+            if (!StringUtils.hasText(name)) {
+                name = String.valueOf(row.get("apt_seq"));
+            }
+            sb.append("\n• ").append(name);
+            if (pyeong > 0) {
+                sb.append(' ').append(pyeong).append("평");
+            }
+            // 월세는 "보증금/월세" 로 붙여 적는다 — 보증금만 적으면 월세 거래가 싸 보인다.
+            sb.append(rent ? (monthly > 0 ? " 월세 " : " 전세 ") : " 매매 ");
+            sb.append(money(amount));
+            if (rent && monthly > 0) {
+                sb.append('/').append(money(monthly));
+            }
+            sb.append(" · ").append(dateText(ymd));
+        }
+        int rest = total - rows.size();
+        if (rest > 0) {
+            sb.append("\n외 ").append(rest).append("곳");
+        }
+        return sb.toString();
+    }
+
+    /** 매매·전월세 중 더 최근 계약일. 이 값이 "어디까지 알렸나" 로 적힌다. */
+    private static long latestYmd(Map<String, Object> row) {
+        return Math.max(asLong(row.get("trade_ymd")), asLong(row.get("rent_ymd")));
     }
 
     private boolean sendAlert(Map<String, Object> row) {
@@ -381,6 +534,17 @@ public class KakaoNotifyService {
                     newAccess, expiresAt(expiresIn), username);
         }
         return newAccess;
+    }
+
+    /** 이 사람이 새 거래 알림을 켰는지. 컬럼이 없으면 묻지 않는다(없는 컬럼은 오류다). */
+    private boolean newDealOn(String username) {
+        if (!memberService.newDealColumnsReady()) {
+            return false;
+        }
+        Boolean on = jdbc().queryForObject(
+                "select notify_new_deal from member.estate_kakao where username = ?",
+                Boolean.class, username);
+        return Boolean.TRUE.equals(on);
     }
 
     private void markSent(String username) {
