@@ -531,7 +531,7 @@ name, info, lon, lat}]}`.
   **"보증금/월세"** 로 붙여 적는다 — 보증금만 적으면 월세 거래가 싸 보인다.
 - **컬럼 2개가 둘 다 있어야 켜진다**(`estate_favorite.deal_notified_ymd` ·
   `estate_kakao.notify_new_deal`, 스크립트 `sj-lab/db/estate/estate_member_new_deal.sql`,
-  **미실행**). 없으면 `GET /member/kakao/status` 가 `new_deal_ready:false` 로 답하고
+  **2026-12-09 둘 다 있는 것을 확인**). 없으면 `GET /member/kakao/status` 가 `new_deal_ready:false` 로 답하고
   화면이 그 스위치만 숨긴다. **하나만 있는 상태로 질의하면 오류**라 둘을 함께 센다.
 - 쪽지 본문은 `KakaoNotifyService.dealText` 가 만들고 **단위 테스트가 있다**
   (`KakaoDealTextTest`). 카카오톡은 한 번 가면 취소할 수 없어 "보내 보고 고치기" 가 안 된다.
