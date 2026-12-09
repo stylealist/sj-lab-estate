@@ -56,8 +56,25 @@ public class EstateService {
      */
     private static final Duration REGIONS_TTL = Duration.ofHours(6);
 
+    /**
+     * 적재 현황(meta) 캐시 기한.
+     *
+     * <p>한 번에 6가지를 읽는다 — 두 표의 추정 행 수, 매매·전월세의 가장 이른·늦은 달,
+     * 마지막 적재 시각이다. 하나하나는 인덱스 조회지만 <b>합치면 운영에서 273ms</b> 였고
+     * (2026-12-09 실측), 이 값이 와야 화면이 기본 기간을 정하고 <b>그제서야 지도가 핀을
+     * 부른다</b> — 첫 화면에서 핀이 늦게 뜨는 사슬의 한 칸이었다.
+     *
+     * <p>내용은 <b>수집이 돌 때만</b> 바뀌고 수집은 하루 한 번이다. 지역 목록(6시간)보다는
+     * 짧게 두어 "마지막 적재 시각"이 너무 뒤처지지 않게 한다.
+     */
+    private static final Duration META_TTL = Duration.ofMinutes(10);
+
     private volatile List<Map<String, Object>> cachedRegions;
     private volatile Instant regionsLoadedAt;
+    private volatile Map<String, Object> cachedMeta;
+    private volatile Instant metaLoadedAt;
+    private final java.util.concurrent.atomic.AtomicBoolean metaRefreshing =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
     /** 갱신이 겹쳐 같은 무거운 조회를 여러 번 돌리지 않게 한다. */
     private final java.util.concurrent.atomic.AtomicBoolean regionsRefreshing =
             new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -154,6 +171,48 @@ public class EstateService {
      * 세지 않는다({@code count(distinct)} 도 전건 훑기라 느리다) — 화면이 지역 목록 길이로 센다.
      */
     public Map<String, Object> getMeta() {
+        Map<String, Object> cached = cachedMeta;
+        Instant loadedAt = metaLoadedAt;
+        if (cached != null && loadedAt != null && Instant.now().isBefore(loadedAt.plus(META_TTL))) {
+            return cached;
+        }
+        /*
+          **기한이 지나도 사용자를 기다리게 하지 않는다**(지역 목록과 같은 방식). 가진 값을
+          바로 주고 갱신은 뒤에서 한다 — 그러지 않으면 10분마다 한 사람이 그 수백 ms 를
+          혼자 물고, 하필 그 사람의 첫 화면에서 지도가 늦게 뜬다.
+        */
+        if (cached != null) {
+            refreshMetaInBackground();
+            return cached;
+        }
+        return storeMeta();
+    }
+
+    private Map<String, Object> storeMeta() {
+        Map<String, Object> loaded = loadMeta();
+        cachedMeta = loaded;
+        metaLoadedAt = Instant.now();
+        return loaded;
+    }
+
+    private void refreshMetaInBackground() {
+        if (!metaRefreshing.compareAndSet(false, true)) {
+            return;
+        }
+        Thread worker = new Thread(() -> {
+            try {
+                storeMeta();
+            } catch (Exception e) {
+                log.warn("적재 현황 갱신 실패 — 이전 값을 계속 사용한다: {}", e.getClass().getSimpleName());
+            } finally {
+                metaRefreshing.set(false);
+            }
+        }, "estate-meta-refresh");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private Map<String, Object> loadMeta() {
         EstateMapper mapper = mapper();
         Map<String, Object> meta = new LinkedHashMap<>(mapper.selectRowEstimates());
 
@@ -306,6 +365,12 @@ public class EstateService {
     public void warmUpRegions() {
         Thread worker = new Thread(() -> {
             try {
+                // 적재 현황을 먼저 받아 둔다(2026-12-09) — 화면이 이 값으로 **기본 기간**을
+                // 정하고 그제서야 지도가 핀을 부른다. 짧고(수백 ms) 지역 목록보다 먼저 쓰인다.
+                long metaStarted = System.currentTimeMillis();
+                getMeta();
+                log.info("적재 현황 예열 완료: ({}ms)", System.currentTimeMillis() - metaStarted);
+
                 long started = System.currentTimeMillis();
                 int count = getRegions().size();
                 log.info("지역 목록 예열 완료: {}개 ({}ms)", count, System.currentTimeMillis() - started);
