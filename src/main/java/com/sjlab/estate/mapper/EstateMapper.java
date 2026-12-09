@@ -123,6 +123,9 @@ public interface EstateMapper {
     /** 지도 데이터(map 스키마)를 읽을 권한이 있는지. 없으면 편의시설 줄을 숨긴다. */
     String existsFacilityGrant();
 
+    /** 학교 표가 있고 읽을 수 있는지(나중에 생긴 표라 따로 본다). */
+    String existsSchoolGrant();
+
     /**
      * 단지 반경 안의 <b>생활 편의시설 수와 가장 가까운 거리</b>.
      *

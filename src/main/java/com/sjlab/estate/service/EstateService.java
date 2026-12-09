@@ -898,7 +898,51 @@ public class EstateService {
     /** 지도 레이어로 켤 수 있는 종류. <b>여기 없는 값은 받지 않는다</b>(표 이름을 고르는 열쇠다). */
     private static final List<String> FACILITY_KINDS = List.of(
             "convenience_store", "bus_stop_info", "pharmacy",
-            "hospital", "government_office", "cctv_info");
+            "hospital", "government_office", "cctv_info", "school");
+
+    /**
+     * 학교 표(`map.school`)가 준비됐는지. <b>나머지 여섯 종류와 따로 본다</b>(2026-12-09) —
+     * 나중에 생긴 표라 권한 묶음에 없고, 함께 묶으면 학교 하나 때문에 주변시설이 통째로 꺼진다.
+     * 표·컬럼 확인과 같은 규칙이다(한 번 있다고 확인하면 뒤집지 않고, 없으면 60초마다 다시 본다).
+     */
+    private volatile boolean schoolTableExists = false;
+    private volatile long schoolTableCheckedAt = 0L;
+
+    private boolean schoolReady() {
+        if (schoolTableExists) {
+            return true;
+        }
+        long now = System.currentTimeMillis();
+        if (now - schoolTableCheckedAt > 60_000L) {
+            try {
+                schoolTableExists = mapper().existsSchoolGrant() != null;
+            } catch (RuntimeException e) {
+                log.info("학교 표 확인 실패: {}", e.getClass().getSimpleName());
+            }
+            schoolTableCheckedAt = now;
+        }
+        return schoolTableExists;
+    }
+
+    /**
+     * 지금 켤 수 있는 주변시설 종류. 화면이 <b>없는 레이어 단추를 그리지 않게</b> 알려 준다.
+     *
+     * <p>권한이 없으면 빈 목록이다(주변시설 자체가 꺼진 상태). 학교처럼 표가 따로인 종류는
+     * 그 표가 있을 때만 들어간다 — 켤 수 없는 단추를 보여 주면 "눌러도 아무것도 안 나온다"가 된다.
+     */
+    public List<String> availableFacilityKinds() {
+        if (!facilityGrantReady()) {
+            return List.of();
+        }
+        List<String> kinds = new ArrayList<>();
+        for (String kind : FACILITY_KINDS) {
+            if ("school".equals(kind) && !schoolReady()) {
+                continue;
+            }
+            kinds.add(kind);
+        }
+        return kinds;
+    }
 
     /** 한 종류가 한 화면에 올릴 수 있는 점의 수. 넘으면 지도가 버벅인다. */
     private static final int FACILITY_PER_KIND = 300;
@@ -922,6 +966,10 @@ public class EstateService {
                     picked.add(trimmed);
                 }
             }
+        }
+        // 표가 아직 없는 종류는 조용히 뺀다 — 질의에 넣으면 나머지 종류까지 함께 실패한다
+        if (picked.contains("school") && !schoolReady()) {
+            picked.remove("school");
         }
         if (picked.isEmpty()) {
             return "{\"ready\":true,\"items\":[]}";

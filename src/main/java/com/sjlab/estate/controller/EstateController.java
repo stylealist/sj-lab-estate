@@ -56,6 +56,8 @@ public class EstateController {
             body.put("detail", readiness.get("detail"));
         }
         body.put("propertyTypes", estateService.propertyTypes());
+        // 지금 켤 수 있는 주변시설 종류 — 화면이 없는 레이어 단추를 그리지 않게 한다
+        body.put("facilityKinds", estateService.availableFacilityKinds());
         return body;
     }
 

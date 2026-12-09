@@ -350,6 +350,18 @@
       (GRANT 는 DB 담당자가 실행한다) — 그때는 편의시설 줄만 숨기고 나머지는 그대로 돈다.
       `has_table_privilege` 는 권한이 없어도 누구나 부를 수 있다.
     -->
+    <!--
+      학교 표(`map.school`)는 **나중에 생긴 것이라 따로 확인한다.** 나머지 여섯 종류가 열려
+      있어도 이 표는 없을 수 있다(스크립트 `db/map/map_school.sql` 는 담당자가 실행한다) —
+      함께 묶어 보면 학교 하나 때문에 주변시설 전체가 꺼진다.
+      표가 없을 때 `has_table_privilege` 는 오류를 내므로 `to_regclass` 로 **존재부터** 본다.
+    -->
+    <select id="existsSchoolGrant" resultType="string">
+        select case when to_regclass('map.school') is not null
+                     and has_table_privilege(current_user, 'map.school', 'SELECT')
+                    then 'y' else null end
+    </select>
+
     <select id="existsFacilityGrant" resultType="string">
         select case when has_schema_privilege(current_user, 'map', 'USAGE')
                      and has_table_privilege(current_user, 'map.convenience_store', 'SELECT')
@@ -496,6 +508,37 @@
                                                        floor((ST_Y(x2.geom) - b.min_y) / b.cell_h)) as rn
                                  from map.government_office x2, bounds b
                                 where x2.geom &amp;&amp; b.box
+                             ) r order by r.rn limit #{perKind}
+                           ) p on p.tid = x.ctid
+                    )
+                </when>
+                <!--
+                  학교(2026-12-09). 다른 종류와 두 가지가 다르다.
+
+                  * **폐교를 거른다**(`operation_state`). 표에는 남겨 두고 조회에서 뺀다 —
+                    지워 버리면 원천이 다시 '운영' 으로 바꿀 때 되살릴 길이 없다.
+                  * **학교급을 `name` 이 아니라 `info` 에 담는다.** 이름 옆에 "초등학교" 를
+                    붙이면 "대치초등학교 초등학교" 가 된다(이름에 이미 들어 있다).
+                -->
+                <when test="k == 'school'">
+(
+                    select 'school' as kind, x.school_nm as name,
+                           json_build_object('학교명', x.school_nm, '구분', x.school_level,
+                                             '설립', x.establish_type, '주소', x.rdnmadr,
+                                             '교육지원청', x.sprt_edofc_nm) as info,
+                           ST_X(ST_Transform(x.geom, 4326)) as lon,
+                           ST_Y(ST_Transform(x.geom, 4326)) as lat,
+                           null::text as stream
+                      from map.school x
+                      join (
+                             select r.tid from (
+                               select x2.ctid as tid,
+                                      row_number() over (
+                                          partition by floor((ST_X(x2.geom) - b.min_x) / b.cell_w),
+                                                       floor((ST_Y(x2.geom) - b.min_y) / b.cell_h)) as rn
+                                 from map.school x2, bounds b
+                                where x2.geom &amp;&amp; b.box
+                                  and coalesce(x2.operation_state, '') not in ('폐교', '폐지')
                              ) r order by r.rn limit #{perKind}
                            ) p on p.tid = x.ctid
                     )
