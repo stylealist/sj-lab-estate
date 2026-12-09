@@ -212,19 +212,24 @@ public class EstateController {
             @RequestParam(required = false) Integer toYm,
             @RequestParam(required = false) Integer limit,
             /*
-              내가 담아 둔 단지(쉼표로 이어 보낸다). **먼저 고른다** — 상한 때문에 거래가 많은
-              순으로 자르면 빽빽한 동네에서 관심·목표가·메모·임장을 남긴 단지가 잘려 나갔다.
-              로그인하지 않았으면 비어 있고, 그때는 종전과 똑같이 동작한다.
+              내가 담아 둔 단지(쉼표로 이어 보낸다). `onlyKeys=1` 과 **함께** 쓴다 — 화면 영역
+              조회가 상한에 잘려 내 단지가 빠졌을 때 **그것만 따로** 받는 보충 조회다.
+
+              **화면 영역 조회에 섞어 보내지 말 것**(2026-12-09 에 그렇게 바꿨다). 섞으면
+              사람마다 응답이 달라져 **무거운 조회의 캐시를 아무도 나눠 쓰지 못한다.**
             */
-            @RequestParam(required = false) String keys) {
+            @RequestParam(required = false) String keys,
+            /** 1 이면 bbox 를 보지 않고 `keys` 의 단지만 돌려준다(보충 조회). */
+            @RequestParam(required = false, defaultValue = "0") String onlyKeys) {
         checkPropertyType(propertyType);
         checkYm(fromYm, "fromYm");
         checkYm(toYm, "toYm");
 
+        boolean markedOnly = "1".equals(onlyKeys) || "true".equalsIgnoreCase(onlyKeys);
         double[] box = parseBbox(bbox);
         String geojson = estateService.getMapComplexPins(
                 box[0], box[1], box[2], box[3], fromYm, toYm, limit == null ? 300 : limit,
-                splitKeys(keys));
+                splitKeys(keys), markedOnly);
 
         /*
           **내 단지 목록이 실리면 공용 캐시에 담지 않는다**(`private`). 사람마다 결과가 다른데

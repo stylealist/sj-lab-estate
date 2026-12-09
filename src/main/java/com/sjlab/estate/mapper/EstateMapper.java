@@ -154,10 +154,17 @@ public interface EstateMapper {
             @Param("sggCd") String sggCd, @Param("aptSeq") String aptSeq);
 
     /**
-     * 화면 영역(EPSG:3857) 안의 단지 핀 + 기간 평균가. <b>Feature 배열 JSON 문자열</b>을 돌려준다 —
-     * 행 목록을 Map 으로 옮기는 것만으로 단지 381개에 400ms 가 들었다(2026-10-28).
+     * 화면 영역(EPSG:3857) 안의 단지 핀 + 기간 평균가.
+     *
+     * <p><b>한 행에 두 칸</b>을 돌려준다 — {@code features}(Feature 배열 JSON 문자열)와
+     * {@code picked_count}(상한을 걸어 고른 단지 수). 행 목록을 Map 으로 옮기는 것만으로 단지
+     * 381개에 400ms 가 들어 배열은 DB 가 조립한다(2026-10-28) — 한 행이라 이 비용은 없다.
+     *
+     * <p>{@code picked_count} 는 <b>상한에 잘렸는지</b>를 알려 주려고 함께 센다(2026-12-09).
+     * 응답 개수로는 알 수 없다 — 고른 뒤 "그 기간에 거래가 있는 단지만" 남기므로 잘렸는데도
+     * 결과가 상한보다 적을 수 있다(실측: 상한 300 · 고른 300 · 내보낸 295).
      */
-    String selectComplexPins(
+    java.util.Map<String, Object> selectComplexPins(
             @Param("minX") double minX,
             @Param("minY") double minY,
             @Param("maxX") double maxX,
@@ -165,8 +172,10 @@ public interface EstateMapper {
             @Param("fromYm") Integer fromYm,
             @Param("toYm") Integer toYm,
             @Param("limit") int limit,
-            /** 내가 담아 둔 단지 — 먼저 고른다. 비어 있으면 조건이 끼지 않는다. */
-            @Param("keys") java.util.List<String> keys);
+            /** 내가 담아 둔 단지. {@code onlyKeys} 일 때만 쓰인다. */
+            @Param("keys") java.util.List<String> keys,
+            /** true 면 bbox 대신 <b>이 단지들만</b> 고른다(보충 조회). */
+            @Param("onlyKeys") boolean onlyKeys);
 
     // ── 단지(아파트) 단위 ────────────────────────────────────────────────
     // 단지 키는 apt_seq 이고 앞 5자리가 시군구 코드다. **인덱스가 없어 sgg_cd 를 반드시 함께**

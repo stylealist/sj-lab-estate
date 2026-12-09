@@ -375,11 +375,38 @@ public class EstateService {
                 int count = getRegions().size();
                 log.info("지역 목록 예열 완료: {}개 ({}ms)", count, System.currentTimeMillis() - started);
 
-                // 지도 경계도 미리 깎아 둔다 — 첫 방문자가 8초를 기다리지 않도록.
-                // 화면 기본값이 서울이라 서울부터 받아 둔다.
+                /*
+                  지도 경계도 미리 깎아 둔다 — 첫 방문자가 8초를 기다리지 않도록.
+
+                  **화면이 부르는 것과 똑같은 세 가지를, 똑같은 기간으로** 받아 둔다(2026-12-09).
+                  종전에는 서울 시군구를 기간 없이(`null`) 한 번만 깨웠는데, 화면은 늘 기간을
+                  붙여 부르므로 **캐시 키가 어긋나** 집계를 다시 읽었다(실측 2.7초). 시도 경계와
+                  기본 지역 읍면동은 아예 예열 대상이 아니어서 각각 2.0초·2.3초였다.
+                  (같은 함정이 2026-10-28 에 한 번 기록돼 있는데 서울만 고쳐져 있었다.)
+                */
+                int[] firstScreen = defaultPeriod();
+                Integer firstFrom = firstScreen == null ? null : firstScreen[0];
+                Integer firstTo = firstScreen == null ? null : firstScreen[1];
                 long mapStarted = System.currentTimeMillis();
-                getMapRegionsSgg("11", null, null);
-                log.info("지도 경계 예열 완료: 서울 시군구 ({}ms)", System.currentTimeMillis() - mapStarted);
+                getMapRegionsSido(firstFrom, firstTo, false);
+                getMapRegionsSgg("11", firstFrom, firstTo);
+                getMapRegionsEmd(DEFAULT_SGG_CD, firstFrom, firstTo);
+                log.info("지도 경계 예열 완료: 첫 화면 3종 ({}ms)", System.currentTimeMillis() - mapStarted);
+
+                /*
+                  **화면 기본 지역(강남구)의 패널 자료도 받아 둔다**(2026-12-09). 첫 화면에서
+                  읍면동 목록과 단지 목록을 바로 부르는데, 담아 두기 전에는 그 둘이 각각
+                  0.2초·0.3초였다(처음 건드리는 시군구는 0.7초·1.3초). 기본값이 정해져 있으니
+                  **누가 들어오든 같은 둘**이라 예열이 그대로 맞는다.
+
+                  기본 지역을 화면과 서버 두 곳에 적어 두지 않으려고 상수 하나(DEFAULT_SGG_CD)로
+                  둔다 — 화면 기본값을 바꾸면 여기만 같이 고치면 된다.
+                */
+                long panelStarted = System.currentTimeMillis();
+                getEmdList(DEFAULT_SGG_CD);
+                getComplexes(DEFAULT_SGG_CD, null, null, DEFAULT_COMPLEX_LIMIT);
+                log.info("기본 지역 패널 예열 완료: {} ({}ms)", DEFAULT_SGG_CD,
+                        System.currentTimeMillis() - panelStarted);
 
                 warmUpRemainingSido();
                 warmUpSidoStats();
@@ -481,9 +508,79 @@ public class EstateService {
         }
     }
 
-    /** 그 시군구의 읍면동 목록. 자연키 인덱스를 타서 빠르므로 캐시하지 않는다(실측 51ms). */
+    /**
+     * 시군구별 목록(읍면동 · 단지) 캐시.
+     *
+     * <p><b>왜 담아 두는가</b>: 화면이 지역을 고르면 이 둘을 바로 부르는데, 그 시군구를 처음
+     * 건드릴 때 각각 <b>0.7초 · 1.3초</b>가 걸린다(2026-12-09 실측, 성남 분당 41135. 강남은
+     * 0.2 · 0.3초). 990만 건에서 그 시군구만 추려 묶는 일이라 결과는 <b>수집이 돌 때만</b>
+     * 바뀐다 — 지역 목록 캐시와 같은 성질이다.
+     *
+     * <p>키는 "종류:시군구[:상한]"이고 시군구 수(251)만큼만 쌓인다.
+     */
+    /**
+     * 화면이 처음 여는 지역(서울 강남구)과 그때 받는 단지 수.
+     *
+     * <p>화면의 {@code DEFAULT_SGG_CD}·{@code COMPLEX_LIMIT} 와 <b>같은 값이어야</b> 예열이
+     * 맞는다(다르면 캐시 키가 어긋나 예열이 헛돈다). 화면 기본값을 바꾸면 여기도 고칠 것.
+     */
+    private static final String DEFAULT_SGG_CD = "11680";
+
+    private static final int DEFAULT_COMPLEX_LIMIT = 200;
+
+    private static final long SGG_LIST_TTL_MS = 6L * 60 * 60 * 1000;
+
+    /** 시군구 251개 × 두 종류를 담고도 남는다(넘치면 통째로 비운다). */
+    private static final int SGG_LIST_CACHE_MAX = 600;
+
+    private final java.util.Map<String, CachedRows> sggListCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static final class CachedRows {
+        private final List<Map<String, Object>> rows;
+        private final long madeAt;
+
+        private CachedRows(List<Map<String, Object>> rows) {
+            this.rows = rows;
+            this.madeAt = System.currentTimeMillis();
+        }
+
+        private boolean fresh() {
+            return System.currentTimeMillis() - madeAt < SGG_LIST_TTL_MS;
+        }
+    }
+
+    /**
+     * 담아 둔 목록을 돌려주고, 없으면 읽어서 담는다.
+     *
+     * <p><b>복사해서 돌려준다</b> — 담아 둔 목록을 그대로 내보내면 받은 쪽이 손대는 순간
+     * 다음 사람에게 그 결과가 나간다.
+     */
+    private List<Map<String, Object>> cachedSggRows(
+            String key, java.util.function.Supplier<List<Map<String, Object>>> loader) {
+        CachedRows cached = sggListCache.get(key);
+        if (cached != null && cached.fresh()) {
+            return new ArrayList<>(cached.rows);
+        }
+        List<Map<String, Object>> rows = loader.get();
+        if (rows == null) {
+            rows = List.of();
+        }
+        if (sggListCache.size() >= SGG_LIST_CACHE_MAX) {
+            sggListCache.clear();
+        }
+        sggListCache.put(key, new CachedRows(new ArrayList<>(rows)));
+        return new ArrayList<>(rows);
+    }
+
+    /**
+     * 그 시군구의 읍면동 목록.
+     *
+     * <p>종전에는 "자연키 인덱스를 타서 빠르다(51ms)"고 적혀 있었는데 그건 <b>두 번째부터</b>다
+     * — 처음 건드리는 시군구는 741ms 였다(2026-12-09 실측). 그래서 담아 둔다.
+     */
     public List<Map<String, Object>> getEmdList(String sggCd) {
-        return mapper().selectEmdList(sggCd);
+        return cachedSggRows("emd:" + sggCd, () -> mapper().selectEmdList(sggCd));
     }
 
     /**
@@ -888,7 +985,7 @@ public class EstateService {
      */
     public String getMapComplexPins(
             double minX, double minY, double maxX, double maxY, Integer fromYm, Integer toYm, int limit,
-            java.util.List<String> keys) {
+            java.util.List<String> keys, boolean onlyKeys) {
         int capped = Math.max(1, Math.min(limit, PIN_LIMIT_MAX));
         /*
           내 단지 목록은 **정리해서** 쓴다 — 중복을 지우고 개수를 막는다. 화면이 보내는 값이라
@@ -900,14 +997,24 @@ public class EstateService {
                     + "\"reason\":\"NO_TABLE\",\"message\":\"단지 좌표 표가 아직 만들어지지 않았습니다.\"}";
         }
 
-        // bbox 는 화면이 1km 격자로 끊어 보내므로 그대로 키로 써도 같은 영역이 같은 키가 된다.
         /*
-          **캐시 키에 내 단지 목록도 넣는다.** 넣지 않으면 먼저 담긴 사람의 결과가 다른 사람에게
-          그대로 나간다(이 조회는 로그인 없이도 부를 수 있다). 목록 자체는 길어서 해시로 줄인다.
+          **무거운 조회(화면 영역)와 보충 조회(내 단지)를 다른 키로 담는다**(2026-12-09).
+
+          종전에는 내 단지 목록을 화면 영역 조회에 섞어 보내 **캐시 키에 그 목록까지** 들어갔다.
+          그러면 로그인한 사람은 저마다 자기 키를 쓰므로 **무거운 조회를 아무도 나눠 쓰지 못한다**
+          (바로 그 조회가 0.5초짜리다). 지금은 화면 영역 조회에 목록이 끼지 않아 **모두가 같은
+          것을 받고**, 사람마다 다른 부분만 가벼운 보충 조회로 받는다(기본키로 몇 개를 찾는다).
+
+          bbox 는 화면이 1km 격자로 끊어 보내므로 그대로 키로 써도 같은 영역이 같은 키가 된다.
         */
-        String cacheKey = Math.round(minX) + "," + Math.round(minY) + "," + Math.round(maxX) + ","
-                + Math.round(maxY) + ":" + fromYm + "-" + toYm + ":" + capped
-                + (marked.isEmpty() ? "" : ":m" + marked.hashCode());
+        if (onlyKeys && marked.isEmpty()) {
+            return "{\"type\":\"FeatureCollection\",\"coordinates_ready\":true,"
+                    + "\"pins_truncated\":false,\"features\":[]}";
+        }
+        String cacheKey = onlyKeys
+                ? "k:" + marked.hashCode() + ":" + fromYm + "-" + toYm
+                : Math.round(minX) + "," + Math.round(minY) + "," + Math.round(maxX) + ","
+                        + Math.round(maxY) + ":" + fromYm + "-" + toYm + ":" + capped;
         CachedJson cachedPins = pinJsonCache.get(cacheKey);
         if (cachedPins != null && cachedPins.fresh(PIN_JSON_TTL_MS)) {
             return cachedPins.json;
@@ -919,16 +1026,27 @@ public class EstateService {
 
         // **Feature 배열은 DB 가 만들어 준다**(2026-10-28) — 행 목록을 Map 으로 옮기는 비용이
         // 단지 381개에 400ms 였다(DB 쿼리 자체는 62ms). 받은 문자열에 머리말만 붙인다.
-        String features = geocoded == 0
-                ? "[]"
-                : mapper().selectComplexPins(minX, minY, maxX, maxY, fromYm, toYm, capped, marked);
+        // 한 행·두 칸(features · picked_count)이라 그 비용은 없다.
+        Map<String, Object> row = geocoded == 0
+                ? null
+                : mapper().selectComplexPins(minX, minY, maxX, maxY, fromYm, toYm,
+                        onlyKeys ? Math.max(capped, marked.size()) : capped, marked, onlyKeys);
+        String features = row == null ? null : (String) row.get("features");
         if (features == null || features.isBlank()) {
             features = "[]";
         }
+        /*
+          **상한에 잘렸는지 함께 알려 준다**(2026-12-09). 화면은 "내 단지를 먼저 골라 달라"는
+          목록을 지도보다 늦게 받는데, 잘리지 않았으면 그 목록을 보내도 결과가 같다 — 같은
+          화면을 한 번 더 받지 않게 하려고 이 값을 내려보낸다. **결과 개수로는 판정할 수
+          없다**(고른 뒤 기간 조건으로 더 걸러내므로 잘려도 개수가 상한보다 적다).
+        */
+        boolean truncated = !onlyKeys && row != null && longOf(row.get("picked_count")) >= capped;
 
         String json = "{\"type\":\"FeatureCollection\",\"coordinates_ready\":" + (geocoded > 0)
                 + ",\"complex_total\":" + total
                 + ",\"complex_geocoded\":" + geocoded
+                + ",\"pins_truncated\":" + truncated
                 + ",\"features\":" + features + "}";
 
         // 준비 중인 응답은 담지 않는다 — 진행률이 굳어 화면 안내가 멈춘 것처럼 보인다.
@@ -939,6 +1057,11 @@ public class EstateService {
             pinJsonCache.put(cacheKey, new CachedJson(json));
         }
         return json;
+    }
+
+    /** DB 가 돌려준 수를 long 으로 — 드라이버가 Long·BigDecimal 중 무엇으로 주든 받는다. */
+    private static long longOf(Object value) {
+        return value instanceof Number number ? number.longValue() : 0L;
     }
 
     /** 단지 키 상한 — 한 사람의 관심(200) + 메모·임장을 담고도 남는다. */
@@ -1388,7 +1511,17 @@ public class EstateService {
         return fixed;
     }
     public List<Map<String, Object>> getComplexes(String sggCd, String umdNm, String keyword, int limit) {
-        return new ArrayList<>(mapper().selectComplexes(sggCd, umdNm, keyword, limit));
+        /*
+          **읍면동·검색어 없이 시군구만 고른 호출만 담아 둔다**(2026-12-09). 그 형태가 화면이
+          지역을 고를 때마다 부르는 것이고(첫 화면 포함), 검색어까지 키로 삼으면 사람이 치는
+          글자 수만큼 캐시가 불어난다. 검색어가 붙은 호출은 이미 좁아져 빠르다.
+        */
+        boolean plain = (umdNm == null || umdNm.isBlank()) && (keyword == null || keyword.isBlank());
+        if (!plain) {
+            return new ArrayList<>(mapper().selectComplexes(sggCd, umdNm, keyword, limit));
+        }
+        return cachedSggRows("cx:" + sggCd + ":" + limit,
+                () -> mapper().selectComplexes(sggCd, null, null, limit));
     }
 
     /**
