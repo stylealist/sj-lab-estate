@@ -625,6 +625,118 @@
           from b join map.cctv_info x
             on x.geom &amp;&amp; b.box
            and ST_DWithin(ST_Transform(x.geom, 4326)::geography, b.g, #{radius})
+        <if test="withSchool">
+        union all
+        select 'school_elementary', count(*),
+               round(min(ST_Distance(ST_Transform(x.geom, 4326)::geography, b.g)))::int
+          from b join map.school x
+            on x.geom &amp;&amp; b.box
+           and x.school_level = '초등학교'
+           and coalesce(x.operation_state, '') not in ('폐교', '폐지')
+           and ST_DWithin(ST_Transform(x.geom, 4326)::geography, b.g, #{radius})
+        union all
+        select 'school_middle', count(*),
+               round(min(ST_Distance(ST_Transform(x.geom, 4326)::geography, b.g)))::int
+          from b join map.school x
+            on x.geom &amp;&amp; b.box
+           and x.school_level = '중학교'
+           and coalesce(x.operation_state, '') not in ('폐교', '폐지')
+           and ST_DWithin(ST_Transform(x.geom, 4326)::geography, b.g, #{radius})
+        union all
+        select 'school_high', count(*),
+               round(min(ST_Distance(ST_Transform(x.geom, 4326)::geography, b.g)))::int
+          from b join map.school x
+            on x.geom &amp;&amp; b.box
+           and x.school_level = '고등학교'
+           and coalesce(x.operation_state, '') not in ('폐교', '폐지')
+           and ST_DWithin(ST_Transform(x.geom, 4326)::geography, b.g, #{radius})
+        </if>
+    </select>
+
+    <!--
+      종류마다 가장 가까운 한 곳(이름·거리). 자세한 뜻은 EstateMapper.selectNearestFacilities 주석.
+      `&lt;->` 는 XML 에서 그대로 쓸 수 없어 CDATA 로 감싼다.
+    -->
+    <sql id="nearestPoint">
+        (select ST_Transform(ST_SetSRID(ST_MakePoint(lon, lat), 4326), 3857)
+           from estate.apt_complex
+          where sgg_cd = #{sggCd} and apt_seq = #{aptSeq} and lon is not null)
+    </sql>
+    <sql id="nearestOrigin">
+        (select ST_SetSRID(ST_MakePoint(lon, lat), 4326)::geography
+           from estate.apt_complex
+          where sgg_cd = #{sggCd} and apt_seq = #{aptSeq} and lon is not null)
+    </sql>
+
+    <select id="selectNearestFacilities" resultType="map">
+        <if test="withSchool">
+        (select 'school_elementary' as kind, x.school_nm as name,
+                round(ST_Distance(ST_Transform(x.geom, 4326)::geography, <include refid="nearestOrigin"/>))::int as distance_m
+           from map.school x
+          where x.school_level = '초등학교'
+            and coalesce(x.operation_state, '') not in ('폐교', '폐지')
+            and <include refid="nearestPoint"/> is not null
+          order by <![CDATA[ x.geom <-> ]]> <include refid="nearestPoint"/>
+          limit 1)
+        union all
+        (select 'school_middle', x.school_nm,
+                round(ST_Distance(ST_Transform(x.geom, 4326)::geography, <include refid="nearestOrigin"/>))::int
+           from map.school x
+          where x.school_level = '중학교'
+            and coalesce(x.operation_state, '') not in ('폐교', '폐지')
+            and <include refid="nearestPoint"/> is not null
+          order by <![CDATA[ x.geom <-> ]]> <include refid="nearestPoint"/>
+          limit 1)
+        union all
+        (select 'school_high', x.school_nm,
+                round(ST_Distance(ST_Transform(x.geom, 4326)::geography, <include refid="nearestOrigin"/>))::int
+           from map.school x
+          where x.school_level = '고등학교'
+            and coalesce(x.operation_state, '') not in ('폐교', '폐지')
+            and <include refid="nearestPoint"/> is not null
+          order by <![CDATA[ x.geom <-> ]]> <include refid="nearestPoint"/>
+          limit 1)
+        union all
+        </if>
+        (select 'bus_stop_info' as kind, x.stop_name as name,
+                round(ST_Distance(ST_Transform(x.geom, 4326)::geography, <include refid="nearestOrigin"/>))::int as distance_m
+           from map.bus_stop_info x
+          where <include refid="nearestPoint"/> is not null
+          order by <![CDATA[ x.geom <-> ]]> <include refid="nearestPoint"/>
+          limit 1)
+        union all
+        <!--
+          편의점 표는 geometry_columns 에 SRID 0 으로 적혀 있지만 **값은 3857** 이다
+          (컬럼을 typmod 없이 만든 탓). 컬럼을 ST_SetSRID 로 감싸면 GiST 인덱스를 못 타
+          56,193행을 전부 훑는다 — 감싸지 말 것.
+        -->
+        (select 'convenience_store', x.fclty_nm,
+                round(ST_Distance(ST_Transform(x.geom, 4326)::geography, <include refid="nearestOrigin"/>))::int
+           from map.convenience_store x
+          where <include refid="nearestPoint"/> is not null
+          order by <![CDATA[ x.geom <-> ]]> <include refid="nearestPoint"/>
+          limit 1)
+        union all
+        (select 'pharmacy', x.duty_name,
+                round(ST_Distance(ST_Transform(x.geom, 4326)::geography, <include refid="nearestOrigin"/>))::int
+           from map.pharmacy x
+          where <include refid="nearestPoint"/> is not null
+          order by <![CDATA[ x.geom <-> ]]> <include refid="nearestPoint"/>
+          limit 1)
+        union all
+        (select 'hospital', x.duty_name,
+                round(ST_Distance(ST_Transform(x.geom, 4326)::geography, <include refid="nearestOrigin"/>))::int
+           from map.hospital x
+          where <include refid="nearestPoint"/> is not null
+          order by <![CDATA[ x.geom <-> ]]> <include refid="nearestPoint"/>
+          limit 1)
+        union all
+        (select 'government_office', x.fclty_nm,
+                round(ST_Distance(ST_Transform(x.geom, 4326)::geography, <include refid="nearestOrigin"/>))::int
+           from map.government_office x
+          where <include refid="nearestPoint"/> is not null
+          order by <![CDATA[ x.geom <-> ]]> <include refid="nearestPoint"/>
+          limit 1)
     </select>
 
     <!--

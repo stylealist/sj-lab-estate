@@ -138,7 +138,27 @@ public interface EstateMapper {
     List<Map<String, Object>> selectNearbyFacilities(
             @Param("sggCd") String sggCd,
             @Param("aptSeq") String aptSeq,
-            @Param("radius") int radius);
+            @Param("radius") int radius,
+            @Param("withSchool") boolean withSchool);
+
+    /**
+     * 단지에서 <b>가장 가까운 시설 하나</b>를 종류마다 — 이름과 거리까지.
+     *
+     * <p>개수만으로는 "초등학교를 품은 아파트" 인지 알 수 없다. 거리에는 상한을 두지 않는다 —
+     * 800m 떨어진 초등학교도 "가장 가까운 초등학교" 로서 알 값어치가 있고, 반경을 두면
+     * 외곽 단지는 줄이 통째로 비어 버린다.
+     *
+     * <p><b>KNN 정렬(`geom &lt;-&gt; 점`)로 인덱스를 탄다</b> — 거리를 재서 정렬하면 표를
+     * 전부 훑는다. 정렬은 3857(빠름)로 하고, <b>돌려주는 거리는 지구 거리(m)</b>로 다시 잰다
+     * (3857 거리는 위도 37도에서 25% 가량 부풀려진다).
+     *
+     * <p>좌표가 없는 단지는 <b>행이 0개</b>다(각 줄에 좌표 존재 조건을 함께 건다) — 조건이
+     * 없으면 비교 대상이 null 이 되어 아무 시설이나 한 곳이 딸려 나온다.
+     */
+    List<Map<String, Object>> selectNearestFacilities(
+            @Param("sggCd") String sggCd,
+            @Param("aptSeq") String aptSeq,
+            @Param("withSchool") boolean withSchool);
 
     /**
      * 화면 영역 안의 생활 편의시설 — <b>지도 레이어용</b>. 종류마다 따로 상한을 둔다.

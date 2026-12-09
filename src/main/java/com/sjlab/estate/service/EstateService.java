@@ -864,16 +864,22 @@ public class EstateService {
     }
 
     /**
-     * 단지 반경 안의 <b>생활 편의시설</b>(편의점·버스정류장·약국·병원·관공서·CCTV).
+     * 단지 주변 생활 환경 — <b>종류마다 "가장 가까운 한 곳" 의 이름·거리</b>와 반경 안의 개수.
      *
      * <p>지도 서비스가 이미 모아 둔 자료를 <b>같은 DB 안에서 읽기만</b> 한다 — 새로 수집하지
      * 않는다. 권한이 없으면 오류가 아니라 {@code ready:false} 로 답하고 화면이 그 줄을 숨긴다.
      *
-     * <p>개수와 <b>가장 가까운 거리</b>를 함께 준다. 개수만으로는 "500m 안에 병원 90개" 가
-     * 얼마나 가까운지 알 수 없다.
+     * <p><b>이름과 거리가 핵심이다</b>(2026-12-09). 종전에는 반경 안 개수와 최단 거리만 줬는데,
+     * 그것으로는 <b>"초등학교를 품은 아파트"</b> 인지 알 수 없었다 — 어느 학교인지, 급이 무엇인지가
+     * 빠져 있었다. 그래서 초·중·고를 나눠 이름까지 돌려준다.
      *
-     * @param radius 반경(m). 걸어서 갈 만한 거리라 기본 500m 이고 상한을 둔다 — 넓히면
-     *               사각형이 커져 훑는 양이 함께 늘어난다.
+     * <p><b>거리는 직선거리다.</b> 실제로 걷는 길은 더 길다 — 화면이 그렇게 적는다.
+     * 도보 시간은 부동산에서 통용되는 <b>분당 80m</b> 로 환산하고, 식을 화면 여러 곳에
+     * 흩지 않도록 <b>여기서 한 번만</b> 계산한다.
+     *
+     * @param radius 개수를 셀 반경(m). 걸어서 갈 만한 거리라 기본 500m 이고 상한을 둔다 —
+     *               넓히면 사각형이 커져 훑는 양이 함께 늘어난다. <b>가장 가까운 한 곳에는
+     *               반경을 걸지 않는다</b>(외곽 단지는 줄이 통째로 비어 버린다).
      */
     public Map<String, Object> getNearbyFacilities(String aptSeq, int radius) {
         Map<String, Object> result = new LinkedHashMap<>();
@@ -886,13 +892,79 @@ public class EstateService {
             result.put("items", List.of());
             return result;
         }
-        List<Map<String, Object>> rows =
-                mapper().selectNearbyFacilities(sggCdOf(aptSeq), aptSeq, capped);
+
+        // 학교는 나중에 생긴 표라 따로 본다 — 없으면 그 세 줄만 빠지고 나머지는 그대로 나온다.
+        boolean withSchool = schoolReady();
+        String sggCd = sggCdOf(aptSeq);
+        List<Map<String, Object>> counts = mapper().selectNearbyFacilities(sggCd, aptSeq, capped, withSchool);
+        List<Map<String, Object>> nearest = mapper().selectNearestFacilities(sggCd, aptSeq, withSchool);
+
+        Map<String, Object> countByKind = new LinkedHashMap<>();
+        if (counts != null) {
+            for (Map<String, Object> row : counts) {
+                countByKind.put(String.valueOf(row.get("kind")), row.get("cnt"));
+            }
+        }
+
+        // **좌표가 없으면 가장 가까운 곳도 없다** — 개수 줄(CCTV)만 남겨 두면 좌표가 있는 것처럼 보인다.
+        boolean hasCoordinates = nearest != null && !nearest.isEmpty();
+
+        List<Map<String, Object>> items = new ArrayList<>();
+        if (nearest != null) {
+            for (Map<String, Object> row : nearest) {
+                String kind = String.valueOf(row.get("kind"));
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("kind", kind);
+                item.put("label", NEARBY_LABELS.getOrDefault(kind, kind));
+                item.put("name", row.get("name"));
+                item.put("distance_m", row.get("distance_m"));
+                item.put("walk_min", walkMinutes(row.get("distance_m")));
+                item.put("count_in_radius", countByKind.get(kind));
+                items.add(item);
+            }
+        }
+        // 가까운 곳을 찾지 않는 종류(CCTV)도 개수는 알려 준다 — 켜 둔 레이어와 짝이 맞는다.
+        for (String kind : hasCoordinates ? List.of("cctv_info") : List.<String>of()) {
+            if (!countByKind.containsKey(kind)) {
+                continue;
+            }
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("kind", kind);
+            item.put("label", NEARBY_LABELS.getOrDefault(kind, kind));
+            item.put("name", null);
+            item.put("distance_m", null);
+            item.put("walk_min", null);
+            item.put("count_in_radius", countByKind.get(kind));
+            items.add(item);
+        }
+
         result.put("ready", true);
         result.put("reason", "READY");
-        // 좌표가 없는 단지는 행이 0개다 — 화면이 "주변 정보 없음" 으로 읽을 수 있게 그대로 둔다.
-        result.put("items", rows == null ? List.of() : rows);
+        // 좌표가 없는 단지는 줄이 0개다 — 화면이 "좌표가 아직 없다" 로 읽을 수 있게 밝혀 둔다.
+        result.put("coordinates_ready", hasCoordinates);
+        result.put("school_ready", withSchool);
+        result.put("items", items);
         return result;
+    }
+
+    /** 화면에 그대로 뜨는 이름. 종류를 늘리면 여기도 함께 늘릴 것. */
+    private static final Map<String, String> NEARBY_LABELS = Map.ofEntries(
+            Map.entry("school_elementary", "초등학교"),
+            Map.entry("school_middle", "중학교"),
+            Map.entry("school_high", "고등학교"),
+            Map.entry("bus_stop_info", "버스정류장"),
+            Map.entry("convenience_store", "편의점"),
+            Map.entry("pharmacy", "약국"),
+            Map.entry("hospital", "병원"),
+            Map.entry("government_office", "관공서"),
+            Map.entry("cctv_info", "CCTV"));
+
+    /** 직선거리(m) → 도보 분. 부동산에서 쓰는 <b>분당 80m</b> 기준이고 최소 1분이다. */
+    private static Integer walkMinutes(Object distanceMeters) {
+        if (!(distanceMeters instanceof Number n)) {
+            return null;
+        }
+        return Math.max(1, (int) Math.ceil(n.doubleValue() / 80.0));
     }
 
     /** 지도 레이어로 켤 수 있는 종류. <b>여기 없는 값은 받지 않는다</b>(표 이름을 고르는 열쇠다). */
