@@ -126,6 +126,9 @@ public interface EstateMapper {
     /** 학교 표가 있고 읽을 수 있는지(나중에 생긴 표라 따로 본다). */
     String existsSchoolGrant();
 
+    /** 공원 표가 있고 읽을 수 있는지(학교와 같은 이유로 따로 본다). */
+    String existsParkGrant();
+
     /**
      * 단지 반경 안의 <b>생활 편의시설 수와 가장 가까운 거리</b>.
      *
@@ -139,7 +142,8 @@ public interface EstateMapper {
             @Param("sggCd") String sggCd,
             @Param("aptSeq") String aptSeq,
             @Param("radius") int radius,
-            @Param("withSchool") boolean withSchool);
+            @Param("withSchool") boolean withSchool,
+            @Param("withPark") boolean withPark);
 
     /**
      * 단지에서 <b>가장 가까운 시설 하나</b>를 종류마다 — 이름과 거리까지.
@@ -158,7 +162,8 @@ public interface EstateMapper {
     List<Map<String, Object>> selectNearestFacilities(
             @Param("sggCd") String sggCd,
             @Param("aptSeq") String aptSeq,
-            @Param("withSchool") boolean withSchool);
+            @Param("withSchool") boolean withSchool,
+            @Param("withPark") boolean withPark);
 
     /**
      * 화면 영역 안의 생활 편의시설 — <b>지도 레이어용</b>. 종류마다 따로 상한을 둔다.

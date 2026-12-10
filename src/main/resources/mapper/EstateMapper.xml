@@ -362,6 +362,16 @@
                     then 'y' else null end
     </select>
 
+    <!--
+      공원 표(`map.park`)도 학교와 같은 이유로 **따로 확인한다**(스크립트 `db/map/map_park.sql`,
+      담당자 실행). 함께 묶으면 공원 하나 때문에 주변시설이 통째로 꺼진다.
+    -->
+    <select id="existsParkGrant" resultType="string">
+        select case when to_regclass('map.park') is not null
+                     and has_table_privilege(current_user, 'map.park', 'SELECT')
+                    then 'y' else null end
+    </select>
+
     <select id="existsFacilityGrant" resultType="string">
         select case when has_schema_privilege(current_user, 'map', 'USAGE')
                      and has_table_privilege(current_user, 'map.convenience_store', 'SELECT')
@@ -543,6 +553,42 @@
                            ) p on p.tid = x.ctid
                     )
                 </when>
+                <!--
+                  공원(2026-12-10). 학교와 같은 틀이고 `info` 에만 이 표만의 것이 들어간다.
+
+                  * **면적을 사람이 읽는 꼴로 만들어 보낸다**(`12,345㎡`). 화면은 받은 글을 그대로
+                    줄로 그리므로 서식을 SQL 에 두는 쪽이 맞다(다른 종류와 같은 규칙).
+                    `nullif(…, 0)` — 면적을 안 적은 공원이 있어 "0㎡" 로 보이면 틀린 정보가 된다.
+                  * **보유시설 글은 60자에서 자른다.** 한 건에 수백 자(`놀이터+그네+시소+…`)가
+                    오는 곳이 있어 그대로 넣으면 정보 창이 화면을 덮는다.
+                -->
+                <when test="k == 'park'">
+(
+                    select 'park' as kind, x.park_nm as name,
+                           json_build_object('공원명', x.park_nm, '구분', x.park_se,
+                                             '면적', case when nullif(x.park_ar, 0) is null then null
+                                                        else to_char(round(x.park_ar), 'FM999,999,999') || '㎡' end,
+                                             '놀이시설', left(nullif(x.amsmt_fclty, ''), 60),
+                                             '운동시설', left(nullif(x.mvm_fclty, ''), 60),
+                                             '주소', coalesce(nullif(x.rdnmadr, ''), x.lnmadr),
+                                             '관리기관', x.institution_nm,
+                                             '전화번호', x.phone_number) as info,
+                           ST_X(ST_Transform(x.geom, 4326)) as lon,
+                           ST_Y(ST_Transform(x.geom, 4326)) as lat,
+                           null::text as stream
+                      from map.park x
+                      join (
+                             select r.tid from (
+                               select x2.ctid as tid,
+                                      row_number() over (
+                                          partition by floor((ST_X(x2.geom) - b.min_x) / b.cell_w),
+                                                       floor((ST_Y(x2.geom) - b.min_y) / b.cell_h)) as rn
+                                 from map.park x2, bounds b
+                                where x2.geom &amp;&amp; b.box
+                             ) r order by r.rn limit #{perKind}
+                           ) p on p.tid = x.ctid
+                    )
+                </when>
                 <when test="k == 'cctv_info'">
 (
                     select 'cctv_info' as kind, x.cctv_name as name,
@@ -651,6 +697,15 @@
            and coalesce(x.operation_state, '') not in ('폐교', '폐지')
            and ST_DWithin(ST_Transform(x.geom, 4326)::geography, b.g, #{radius})
         </if>
+        <!-- 공원도 나중에 생긴 표라 따로 켠다(`withPark`) — 없으면 이 줄만 빠진다 -->
+        <if test="withPark">
+        union all
+        select 'park', count(*),
+               round(min(ST_Distance(ST_Transform(x.geom, 4326)::geography, b.g)))::int
+          from b join map.park x
+            on x.geom &amp;&amp; b.box
+           and ST_DWithin(ST_Transform(x.geom, 4326)::geography, b.g, #{radius})
+        </if>
     </select>
 
     <!--
@@ -669,6 +724,19 @@
     </sql>
 
     <select id="selectNearestFacilities" resultType="map">
+        <!--
+          공원(2026-12-10) — "숲세권" 을 단지 상세에서 바로 읽을 수 있게 한 줄이다.
+          **공원구분을 이름에 붙이지 않는다**(학교와 같은 이유 — 이름에 이미 들어 있다).
+        -->
+        <if test="withPark">
+        (select 'park' as kind, x.park_nm as name,
+                round(ST_Distance(ST_Transform(x.geom, 4326)::geography, <include refid="nearestOrigin"/>))::int as distance_m
+           from map.park x
+          where <include refid="nearestPoint"/> is not null
+          order by <![CDATA[ x.geom <-> ]]> <include refid="nearestPoint"/>
+          limit 1)
+        union all
+        </if>
         <if test="withSchool">
         (select 'school_elementary' as kind, x.school_nm as name,
                 round(ST_Distance(ST_Transform(x.geom, 4326)::geography, <include refid="nearestOrigin"/>))::int as distance_m
