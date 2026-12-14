@@ -6,6 +6,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -893,14 +894,14 @@ public class EstateService {
             return result;
         }
 
-        // 학교·공원은 나중에 생긴 표라 따로 본다 — 없으면 그 줄만 빠지고 나머지는 그대로 나온다.
-        boolean withSchool = schoolReady();
-        boolean withPark = parkReady();
+        // 나중에 생긴 표(학교·공원·어린이집·도서관·전통시장)는 따로 본다 —
+        // 없으면 그 줄만 빠지고 나머지는 그대로 나온다.
+        List<String> optional = readyOptionalKinds();
         String sggCd = sggCdOf(aptSeq);
         List<Map<String, Object>> counts =
-                mapper().selectNearbyFacilities(sggCd, aptSeq, capped, withSchool, withPark);
+                mapper().selectNearbyFacilities(sggCd, aptSeq, capped, optional);
         List<Map<String, Object>> nearest =
-                mapper().selectNearestFacilities(sggCd, aptSeq, withSchool, withPark);
+                mapper().selectNearestFacilities(sggCd, aptSeq, optional);
 
         Map<String, Object> countByKind = new LinkedHashMap<>();
         if (counts != null) {
@@ -945,8 +946,10 @@ public class EstateService {
         result.put("reason", "READY");
         // 좌표가 없는 단지는 줄이 0개다 — 화면이 "좌표가 아직 없다" 로 읽을 수 있게 밝혀 둔다.
         result.put("coordinates_ready", hasCoordinates);
-        result.put("school_ready", withSchool);
-        result.put("park_ready", withPark);
+        // 화면이 "그 줄이 왜 없나" 를 알 수 있게 종류마다 밝힌다(`school_ready` · `park_ready` …)
+        for (String kind : OPTIONAL_KIND_TABLES.keySet()) {
+            result.put(kind + "_ready", optional.contains(kind));
+        }
         result.put("items", items);
         return result;
     }
@@ -962,7 +965,10 @@ public class EstateService {
             Map.entry("pharmacy", "약국"),
             Map.entry("hospital", "병원"),
             Map.entry("government_office", "관공서"),
-            Map.entry("cctv_info", "CCTV"));
+            Map.entry("cctv_info", "CCTV"),
+            Map.entry("daycare", "어린이집"),
+            Map.entry("library", "도서관"),
+            Map.entry("market", "전통시장"));
 
     /** 직선거리(m) → 도보 분. 부동산에서 쓰는 <b>분당 80m</b> 기준이고 최소 1분이다. */
     private static Integer walkMinutes(Object distanceMeters) {
@@ -975,53 +981,73 @@ public class EstateService {
     /** 지도 레이어로 켤 수 있는 종류. <b>여기 없는 값은 받지 않는다</b>(표 이름을 고르는 열쇠다). */
     private static final List<String> FACILITY_KINDS = List.of(
             "convenience_store", "bus_stop_info", "pharmacy",
-            "hospital", "government_office", "cctv_info", "school", "park");
+            "hospital", "government_office", "cctv_info", "school", "park",
+            "daycare", "library", "market");
 
     /**
-     * 학교 표(`map.school`)가 준비됐는지. <b>나머지 여섯 종류와 따로 본다</b>(2026-12-09) —
-     * 나중에 생긴 표라 권한 묶음에 없고, 함께 묶으면 학교 하나 때문에 주변시설이 통째로 꺼진다.
-     * 표·컬럼 확인과 같은 규칙이다(한 번 있다고 확인하면 뒤집지 않고, 없으면 60초마다 다시 본다).
+     * <b>나중에 생긴 표라 종류마다 따로 보는 것들</b> → 표 이름.
+     *
+     * <p>권한 묶음(`existsFacilityGrant`)에 들어 있지 않아, 함께 묶어 보면 <b>한 표가 없을 때
+     * 주변시설이 통째로 꺼진다.</b> 종류가 다섯이 되면서 같은 코드가 다섯 벌 복사되던 것을
+     * 한 틀로 모았다(2026-12-10) — 늘릴 때는 이 표와 {@code FACILITY_KINDS} · 라벨만 고친다.
+     *
+     * <p><b>표 이름을 화면에서 받지 않는다.</b> 질의가 이름을 글자로 받으므로 주입 통로는
+     * 아니지만, 아는 종류만 고르는 쪽이 실수를 막는다.
      */
-    private volatile boolean schoolTableExists = false;
-    private volatile long schoolTableCheckedAt = 0L;
+    private static final Map<String, String> OPTIONAL_KIND_TABLES = Map.of(
+            "school", "map.school",
+            "park", "map.park",
+            "daycare", "map.daycare",
+            "library", "map.library",
+            "market", "map.market");
 
-    private boolean schoolReady() {
-        if (schoolTableExists) {
+    /**
+     * 종류별 "표가 있고 · 읽을 수 있고 · <b>안이 비어 있지 않나</b>".
+     * 한 번 된다고 확인하면 뒤집지 않고, 안 되면 60초마다 다시 본다.
+     */
+    private final Map<String, Boolean> optionalKindExists = new ConcurrentHashMap<>();
+    private final Map<String, Long> optionalKindCheckedAt = new ConcurrentHashMap<>();
+
+    /**
+     * 그 종류를 지금 켤 수 있는가.
+     *
+     * <p><b>표가 있어도 비어 있으면 안 켠다</b>(2026-12-14). 어린이집 표를 만들어 두었는데
+     * 원천을 못 받아 0건으로 남자 화면에 <b>켜도 점이 하나도 없는 단추</b>가 생겼다(사용자
+     * 지적). 쓰는 사람 입장에서는 "표가 없는 것" 과 똑같은 일이므로 판단도 같이 한다 —
+     * 수집이 한 번 돌면 <b>60초 안에 재기동 없이</b> 단추가 생긴다.
+     */
+    private boolean kindReady(String kind) {
+        String table = OPTIONAL_KIND_TABLES.get(kind);
+        if (table == null) {
+            return true;      // 권한 묶음에 함께 들어 있는 종류 — 따로 볼 것이 없다
+        }
+        if (Boolean.TRUE.equals(optionalKindExists.get(kind))) {
             return true;
         }
         long now = System.currentTimeMillis();
-        if (now - schoolTableCheckedAt > 60_000L) {
+        if (now - optionalKindCheckedAt.getOrDefault(kind, 0L) > 60_000L) {
             try {
-                schoolTableExists = mapper().existsSchoolGrant() != null;
+                // 순서가 중요하다 — 표가 없는데 행을 물으면 오류다(`&&` 가 앞에서 끊는다)
+                boolean ready = mapper().existsKindGrant(table) != null
+                        && mapper().existsKindRow(kind) != null;
+                optionalKindExists.put(kind, ready);
             } catch (RuntimeException e) {
-                log.info("학교 표 확인 실패: {}", e.getClass().getSimpleName());
+                log.info("{} 표 확인 실패: {}", kind, e.getClass().getSimpleName());
             }
-            schoolTableCheckedAt = now;
+            optionalKindCheckedAt.put(kind, now);
         }
-        return schoolTableExists;
+        return Boolean.TRUE.equals(optionalKindExists.get(kind));
     }
 
-    /**
-     * 공원 표(`map.park`)가 준비됐는지. <b>학교와 또 따로 본다</b>(2026-12-10) — 학교보다
-     * 나중에 생긴 표라 둘을 한 플래그로 묶으면 한쪽이 없을 때 다른 쪽까지 꺼진다.
-     */
-    private volatile boolean parkTableExists = false;
-    private volatile long parkTableCheckedAt = 0L;
-
-    private boolean parkReady() {
-        if (parkTableExists) {
-            return true;
-        }
-        long now = System.currentTimeMillis();
-        if (now - parkTableCheckedAt > 60_000L) {
-            try {
-                parkTableExists = mapper().existsParkGrant() != null;
-            } catch (RuntimeException e) {
-                log.info("공원 표 확인 실패: {}", e.getClass().getSimpleName());
+    /** 지금 읽을 수 있는 "따로 보는 종류" 만. 질의의 {@code <if>} 가 이 목록을 본다. */
+    private List<String> readyOptionalKinds() {
+        List<String> ready = new ArrayList<>();
+        for (String kind : OPTIONAL_KIND_TABLES.keySet()) {
+            if (kindReady(kind)) {
+                ready.add(kind);
             }
-            parkTableCheckedAt = now;
         }
-        return parkTableExists;
+        return ready;
     }
 
     /**
@@ -1036,11 +1062,8 @@ public class EstateService {
         }
         List<String> kinds = new ArrayList<>();
         for (String kind : FACILITY_KINDS) {
-            if ("school".equals(kind) && !schoolReady()) {
-                continue;
-            }
-            if ("park".equals(kind) && !parkReady()) {
-                continue;
+            if (!kindReady(kind)) {
+                continue;       // 표가 아직 없는 종류 — 켤 수 없는 단추를 보여 주지 않는다
             }
             kinds.add(kind);
         }
@@ -1071,12 +1094,7 @@ public class EstateService {
             }
         }
         // 표가 아직 없는 종류는 조용히 뺀다 — 질의에 넣으면 나머지 종류까지 함께 실패한다
-        if (picked.contains("school") && !schoolReady()) {
-            picked.remove("school");
-        }
-        if (picked.contains("park") && !parkReady()) {
-            picked.remove("park");
-        }
+        picked.removeIf(kind -> !kindReady(kind));
         if (picked.isEmpty()) {
             return "{\"ready\":true,\"items\":[]}";
         }

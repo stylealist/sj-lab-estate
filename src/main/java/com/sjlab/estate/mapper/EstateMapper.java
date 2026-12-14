@@ -123,11 +123,27 @@ public interface EstateMapper {
     /** 지도 데이터(map 스키마)를 읽을 권한이 있는지. 없으면 편의시설 줄을 숨긴다. */
     String existsFacilityGrant();
 
-    /** 학교 표가 있고 읽을 수 있는지(나중에 생긴 표라 따로 본다). */
-    String existsSchoolGrant();
+    /**
+     * <b>나중에 생긴 표</b>(학교 · 공원 · 어린이집 · 도서관 · 전통시장)가 있고 읽을 수 있는지.
+     * 종류마다 따로 본다 — 한 표 때문에 주변시설이 통째로 꺼지지 않게.
+     *
+     * @param table `map.school` 처럼 스키마를 붙인 표 이름. <b>서비스가 미리 정해 둔 목록에서만</b>
+     *              고른다(화면이 보낸 값을 그대로 넣지 말 것)
+     */
+    String existsKindGrant(@Param("table") String table);
 
-    /** 공원 표가 있고 읽을 수 있는지(학교와 같은 이유로 따로 본다). */
-    String existsParkGrant();
+    /**
+     * 그 표에 <b>행이 하나라도 있는지</b> — 있으면 {@code "y"}, 비어 있으면 {@code null}.
+     *
+     * <p>표만 있고 비어 있으면 화면에 <b>켜도 점이 없는 단추</b>가 생긴다(2026-12-14 어린이집에서
+     * 실제 발생). 사용자가 겪는 일이 "표가 없는 것" 과 같으므로 함께 본다.
+     *
+     * <p><b>표가 있는 것을 확인한 뒤에만 부를 것</b> — 없는 표를 물으면 오류다.
+     *
+     * @param kind `school`·`park`·`daycare`·`library`·`market`. 질의는 이 값으로 <b>가지만 고르고</b>
+     *             표 이름은 XML 에 박혀 있다(이름을 글자로 끼워 넣지 않는다)
+     */
+    String existsKindRow(@Param("kind") String kind);
 
     /**
      * 단지 반경 안의 <b>생활 편의시설 수와 가장 가까운 거리</b>.
@@ -142,8 +158,7 @@ public interface EstateMapper {
             @Param("sggCd") String sggCd,
             @Param("aptSeq") String aptSeq,
             @Param("radius") int radius,
-            @Param("withSchool") boolean withSchool,
-            @Param("withPark") boolean withPark);
+            @Param("optional") java.util.List<String> optional);
 
     /**
      * 단지에서 <b>가장 가까운 시설 하나</b>를 종류마다 — 이름과 거리까지.
@@ -162,8 +177,7 @@ public interface EstateMapper {
     List<Map<String, Object>> selectNearestFacilities(
             @Param("sggCd") String sggCd,
             @Param("aptSeq") String aptSeq,
-            @Param("withSchool") boolean withSchool,
-            @Param("withPark") boolean withPark);
+            @Param("optional") java.util.List<String> optional);
 
     /**
      * 화면 영역 안의 생활 편의시설 — <b>지도 레이어용</b>. 종류마다 따로 상한을 둔다.

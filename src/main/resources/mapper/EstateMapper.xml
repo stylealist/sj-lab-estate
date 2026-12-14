@@ -351,25 +351,42 @@
       `has_table_privilege` 는 권한이 없어도 누구나 부를 수 있다.
     -->
     <!--
-      학교 표(`map.school`)는 **나중에 생긴 것이라 따로 확인한다.** 나머지 여섯 종류가 열려
-      있어도 이 표는 없을 수 있다(스크립트 `db/map/map_school.sql` 는 담당자가 실행한다) —
-      함께 묶어 보면 학교 하나 때문에 주변시설 전체가 꺼진다.
+      **나중에 생긴 표는 종류마다 따로 확인한다**(학교 · 공원 · 어린이집 · 도서관 · 전통시장).
+      나머지 여섯 종류가 열려 있어도 이 표들은 없을 수 있다(생성 스크립트는 담당자가 실행한다) —
+      함께 묶어 보면 한 표 때문에 주변시설이 통째로 꺼진다.
       표가 없을 때 `has_table_privilege` 는 오류를 내므로 `to_regclass` 로 **존재부터** 본다.
+
+      **표 이름은 파라미터로 받는다**(2026-12-10). 종류가 다섯이 되자 같은 질의가 다섯 벌로
+      복사돼 한 군데를 고치면 나머지가 그대로 남았다. `to_regclass`·`has_table_privilege` 는
+      이름을 **글자로** 받으므로 주입 통로가 되지 않고, 서비스도 미리 정해 둔 목록에서만
+      이름을 고른다(두 겹).
     -->
-    <select id="existsSchoolGrant" resultType="string">
-        select case when to_regclass('map.school') is not null
-                     and has_table_privilege(current_user, 'map.school', 'SELECT')
+    <select id="existsKindGrant" resultType="string">
+        select case when to_regclass(#{table}) is not null
+                     and has_table_privilege(current_user, #{table}, 'SELECT')
                     then 'y' else null end
     </select>
 
     <!--
-      공원 표(`map.park`)도 학교와 같은 이유로 **따로 확인한다**(스크립트 `db/map/map_park.sql`,
-      담당자 실행). 함께 묶으면 공원 하나 때문에 주변시설이 통째로 꺼진다.
+      **표가 있어도 비어 있으면 그 종류는 빼야 한다**(2026-12-14).
+      어린이집 표를 만들어 두었지만 원천을 못 받아 0건인 채로 남았고, 그 결과 화면에
+      **켜도 점이 하나도 없는 단추**가 생겼다(사용자 지적). 표가 없을 때와 사용자가 겪는
+      일이 똑같으므로 판단도 같아야 한다.
+
+      **표 이름을 파라미터로 받지 않는다** — `from` 자리에는 글자를 끼워 넣어야 해서
+      (`${}`) 주입 통로가 열린다. 종류 이름으로 **가지만 고르고** 표 이름은 여기에
+      박아 둔다(주변시설 질의가 쓰는 방식과 같다). 종류를 늘리면 이 가지도 함께 늘릴 것.
+      한 행만 보므로(`limit 1`) 표가 아무리 커도 값싸다.
     -->
-    <select id="existsParkGrant" resultType="string">
-        select case when to_regclass('map.park') is not null
-                     and has_table_privilege(current_user, 'map.park', 'SELECT')
-                    then 'y' else null end
+    <select id="existsKindRow" resultType="string">
+        <choose>
+            <when test="kind == 'school'">select 'y' from map.school limit 1</when>
+            <when test="kind == 'park'">select 'y' from map.park limit 1</when>
+            <when test="kind == 'daycare'">select 'y' from map.daycare limit 1</when>
+            <when test="kind == 'library'">select 'y' from map.library limit 1</when>
+            <when test="kind == 'market'">select 'y' from map.market limit 1</when>
+            <otherwise>select null::text where false</otherwise>
+        </choose>
     </select>
 
     <select id="existsFacilityGrant" resultType="string">
@@ -589,6 +606,98 @@
                            ) p on p.tid = x.ctid
                     )
                 </when>
+                <!-- 어린이집(2026-12-10) — 폐지·휴지는 표에 남겨 두고 **여기서 거른다** -->
+                <when test="k == 'daycare'">
+(
+                    select 'daycare' as kind, x.daycare_nm as name,
+                           json_build_object('어린이집', x.daycare_nm, '유형', x.daycare_se,
+                                             '정원', case when x.capacity_cnt is null then null
+                                                        else x.capacity_cnt || '명' end,
+                                             '현재 인원', case when x.current_cnt is null then null
+                                                        else x.current_cnt || '명' end,
+                                             '남은 자리', case when x.capacity_cnt is null or x.current_cnt is null then null
+                                                        else (x.capacity_cnt - x.current_cnt) || '명' end,
+                                             '놀이터', case when x.playgrnd_cnt is null then null
+                                                        else x.playgrnd_cnt || '개' end,
+                                             '통학차량', x.bus_yn,
+                                             '주소', nullif(x.rdnmadr, ''),
+                                             '전화번호', x.phone_number) as info,
+                           ST_X(ST_Transform(x.geom, 4326)) as lon,
+                           ST_Y(ST_Transform(x.geom, 4326)) as lat,
+                           null::text as stream
+                      from map.daycare x
+                      join (
+                             select r.tid from (
+                               select x2.ctid as tid,
+                                      row_number() over (
+                                          partition by floor((ST_X(x2.geom) - b.min_x) / b.cell_w),
+                                                       floor((ST_Y(x2.geom) - b.min_y) / b.cell_h)) as rn
+                                 from map.daycare x2, bounds b
+                                where x2.geom &amp;&amp; b.box
+                                  and coalesce(x2.oper_status, '') not in ('폐지', '휴지')
+                             ) r order by r.rn limit #{perKind}
+                           ) p on p.tid = x.ctid
+                    )
+                </when>
+                <!-- 도서관(2026-12-10) -->
+                <when test="k == 'library'">
+(
+                    select 'library' as kind, x.library_nm as name,
+                           json_build_object('도서관', x.library_nm, '구분', x.library_se,
+                                             '장서', case when nullif(x.book_cnt, 0) is null then null
+                                                        else to_char(x.book_cnt, 'FM999,999,999') || '권' end,
+                                             '열람석', case when nullif(x.seat_cnt, 0) is null then null
+                                                        else x.seat_cnt || '석' end,
+                                             '평일', case when nullif(x.weekday_open, '') is null then null
+                                                        else x.weekday_open || ' ~ ' || coalesce(x.weekday_close, '') end,
+                                             '휴관일', left(nullif(x.close_day, ''), 60),
+                                             '주소', nullif(x.rdnmadr, ''),
+                                             '전화번호', x.phone_number) as info,
+                           ST_X(ST_Transform(x.geom, 4326)) as lon,
+                           ST_Y(ST_Transform(x.geom, 4326)) as lat,
+                           null::text as stream
+                      from map.library x
+                      join (
+                             select r.tid from (
+                               select x2.ctid as tid,
+                                      row_number() over (
+                                          partition by floor((ST_X(x2.geom) - b.min_x) / b.cell_w),
+                                                       floor((ST_Y(x2.geom) - b.min_y) / b.cell_h)) as rn
+                                 from map.library x2, bounds b
+                                where x2.geom &amp;&amp; b.box
+                             ) r order by r.rn limit #{perKind}
+                           ) p on p.tid = x.ctid
+                    )
+                </when>
+                <!-- 전통시장(2026-12-10) -->
+                <when test="k == 'market'">
+(
+                    select 'market' as kind, x.market_nm as name,
+                           json_build_object('시장', x.market_nm, '유형', x.market_se,
+                                             '개설주기', x.estbl_cycle,
+                                             '점포', case when nullif(x.stor_cnt, 0) is null then null
+                                                        else x.stor_cnt || '곳' end,
+                                             '취급품목', left(nullif(x.trtmnt_prdlst, ''), 60),
+                                             '주차장', x.parking_yn,
+                                             '온누리상품권', x.use_gcct,
+                                             '주소', coalesce(nullif(x.rdnmadr, ''), x.lnmadr),
+                                             '전화번호', x.phone_number) as info,
+                           ST_X(ST_Transform(x.geom, 4326)) as lon,
+                           ST_Y(ST_Transform(x.geom, 4326)) as lat,
+                           null::text as stream
+                      from map.market x
+                      join (
+                             select r.tid from (
+                               select x2.ctid as tid,
+                                      row_number() over (
+                                          partition by floor((ST_X(x2.geom) - b.min_x) / b.cell_w),
+                                                       floor((ST_Y(x2.geom) - b.min_y) / b.cell_h)) as rn
+                                 from map.market x2, bounds b
+                                where x2.geom &amp;&amp; b.box
+                             ) r order by r.rn limit #{perKind}
+                           ) p on p.tid = x.ctid
+                    )
+                </when>
                 <when test="k == 'cctv_info'">
 (
                     select 'cctv_info' as kind, x.cctv_name as name,
@@ -671,7 +780,7 @@
           from b join map.cctv_info x
             on x.geom &amp;&amp; b.box
            and ST_DWithin(ST_Transform(x.geom, 4326)::geography, b.g, #{radius})
-        <if test="withSchool">
+        <if test="optional.contains('school')">
         union all
         select 'school_elementary', count(*),
                round(min(ST_Distance(ST_Transform(x.geom, 4326)::geography, b.g)))::int
@@ -698,11 +807,37 @@
            and ST_DWithin(ST_Transform(x.geom, 4326)::geography, b.g, #{radius})
         </if>
         <!-- 공원도 나중에 생긴 표라 따로 켠다(`withPark`) — 없으면 이 줄만 빠진다 -->
-        <if test="withPark">
+        <if test="optional.contains('park')">
         union all
         select 'park', count(*),
                round(min(ST_Distance(ST_Transform(x.geom, 4326)::geography, b.g)))::int
           from b join map.park x
+            on x.geom &amp;&amp; b.box
+           and ST_DWithin(ST_Transform(x.geom, 4326)::geography, b.g, #{radius})
+        </if>
+        <!-- 어린이집 · 도서관 · 전통시장도 각자 따로 켠다(2026-12-10) -->
+        <if test="optional.contains('daycare')">
+        union all
+        select 'daycare', count(*),
+               round(min(ST_Distance(ST_Transform(x.geom, 4326)::geography, b.g)))::int
+          from b join map.daycare x
+            on x.geom &amp;&amp; b.box
+           and coalesce(x.oper_status, '') not in ('폐지', '휴지')
+           and ST_DWithin(ST_Transform(x.geom, 4326)::geography, b.g, #{radius})
+        </if>
+        <if test="optional.contains('library')">
+        union all
+        select 'library', count(*),
+               round(min(ST_Distance(ST_Transform(x.geom, 4326)::geography, b.g)))::int
+          from b join map.library x
+            on x.geom &amp;&amp; b.box
+           and ST_DWithin(ST_Transform(x.geom, 4326)::geography, b.g, #{radius})
+        </if>
+        <if test="optional.contains('market')">
+        union all
+        select 'market', count(*),
+               round(min(ST_Distance(ST_Transform(x.geom, 4326)::geography, b.g)))::int
+          from b join map.market x
             on x.geom &amp;&amp; b.box
            and ST_DWithin(ST_Transform(x.geom, 4326)::geography, b.g, #{radius})
         </if>
@@ -728,7 +863,7 @@
           공원(2026-12-10) — "숲세권" 을 단지 상세에서 바로 읽을 수 있게 한 줄이다.
           **공원구분을 이름에 붙이지 않는다**(학교와 같은 이유 — 이름에 이미 들어 있다).
         -->
-        <if test="withPark">
+        <if test="optional.contains('park')">
         (select 'park' as kind, x.park_nm as name,
                 round(ST_Distance(ST_Transform(x.geom, 4326)::geography, <include refid="nearestOrigin"/>))::int as distance_m
            from map.park x
@@ -737,7 +872,39 @@
           limit 1)
         union all
         </if>
-        <if test="withSchool">
+        <!--
+          어린이집 · 도서관 · 전통시장(2026-12-10) — 공원과 같은 틀이다. **종류 이름을
+          이름에 덧붙이지 않는다**(이름에 이미 들어 있다).
+        -->
+        <if test="optional.contains('daycare')">
+        (select 'daycare' as kind, x.daycare_nm as name,
+                round(ST_Distance(ST_Transform(x.geom, 4326)::geography, <include refid="nearestOrigin"/>))::int as distance_m
+           from map.daycare x
+          where coalesce(x.oper_status, '') not in ('폐지', '휴지')
+            and <include refid="nearestPoint"/> is not null
+          order by <![CDATA[ x.geom <-> ]]> <include refid="nearestPoint"/>
+          limit 1)
+        union all
+        </if>
+        <if test="optional.contains('library')">
+        (select 'library' as kind, x.library_nm as name,
+                round(ST_Distance(ST_Transform(x.geom, 4326)::geography, <include refid="nearestOrigin"/>))::int as distance_m
+           from map.library x
+          where <include refid="nearestPoint"/> is not null
+          order by <![CDATA[ x.geom <-> ]]> <include refid="nearestPoint"/>
+          limit 1)
+        union all
+        </if>
+        <if test="optional.contains('market')">
+        (select 'market' as kind, x.market_nm as name,
+                round(ST_Distance(ST_Transform(x.geom, 4326)::geography, <include refid="nearestOrigin"/>))::int as distance_m
+           from map.market x
+          where <include refid="nearestPoint"/> is not null
+          order by <![CDATA[ x.geom <-> ]]> <include refid="nearestPoint"/>
+          limit 1)
+        union all
+        </if>
+        <if test="optional.contains('school')">
         (select 'school_elementary' as kind, x.school_nm as name,
                 round(ST_Distance(ST_Transform(x.geom, 4326)::geography, <include refid="nearestOrigin"/>))::int as distance_m
            from map.school x
