@@ -284,6 +284,22 @@ public class MemberController {
                 body);
     }
 
+    /** 임장 날 카카오톡 알림만 켠다·끈다. 날짜·메모·상태는 그대로 둔다. */
+    @PutMapping("/plans/{planId}/notify")
+    public Map<String, Object> setPlanNotify(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String auth,
+            @PathVariable long planId,
+            @RequestBody(required = false) Map<String, Object> body) {
+        if (body == null || !body.containsKey("notify_kakao")) {
+            throw new EstateController.BadRequestException("MISSING_NOTIFY", "알림을 켤지 알려 주세요.");
+        }
+        Object raw = body.get("notify_kakao");
+        boolean on = raw instanceof Boolean flag
+                ? flag
+                : raw != null && "true".equalsIgnoreCase(String.valueOf(raw).trim());
+        return memberService.setPlanNotify(authClient.requireUsername(auth), planId, on);
+    }
+
     /** 다녀옴·취소·되돌리기. 날짜·메모는 건드리지 않는다. */
     @PutMapping("/plans/{planId}/status")
     public Map<String, Object> updatePlanStatus(

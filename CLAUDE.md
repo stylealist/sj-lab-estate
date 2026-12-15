@@ -472,6 +472,7 @@ name, info, lon, lat}]}`.
 | `POST`·`GET /member/reviews/{aptSeq}/files`, `GET`·`DELETE .../files/{fileId}` | 임장 사진·동영상 |
 | `GET /member/plans?status=&from=` · `POST /member/plans/{aptSeq}` | 임장 계획 목록 · 쓰기(같은 날이면 덮어씀). 본문 `notify_kakao` 는 임장 날 알림 |
 | `PUT /member/plans/{planId}/status` · `DELETE /member/plans/{planId}` | 다녀옴·취소·되돌림 · 지우기 |
+| `PUT /member/plans/{planId}/notify` | 임장 날 카카오톡 알림만 켜기·끄기(갈 예정만, 다시 켜면 보낸 기록을 비움) |
 
 - **임장 체크리스트는 "비교" 를 위해 있습니다**(2026-12-01, `member.estate_review`). 메모는 자유
   글이라 단지끼리 견줄 수 없어, 교통·학군·소음·관리를 1~5 로 매깁니다.
@@ -555,6 +556,8 @@ name, info, lon, lat}]}`.
     알림을 다시 켜면 `kakao_notified_at` 을 비웁니다. 메모만 고치면 비우지 않습니다.
     감시는 `KakaoNotifyService.watchVisitPlans`(약 30분, 첫 실행은 기동 2분 뒤)이고
     한국 시간으로 날을 비교합니다. 쪽지 본문은 `visitText`(`KakaoVisitTextTest`).
+    목록에서 켜고 끄는 것은 `PUT /member/plans/{planId}/notify` 입니다. 갈 예정만
+    바꾸고, 다시 켜면 `kakao_notified_at` 을 비웁니다.
 - **누구인지는 토큰으로만 정합니다.** 본문·쿼리의 계정 이름을 믿으면 남의 즐겨찾기를 아무나 읽고
   고칠 수 있습니다. 확인은 `sj-lab-authserver` 의 `GET /auth/me` 에 위임하고(`AuthClient`),
   **토큰 → 계정을 60초 기억**합니다 — 화면 하나가 목록·메모·최근 본 단지를 잇따라 부르는데

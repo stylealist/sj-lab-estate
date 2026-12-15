@@ -1531,6 +1531,31 @@ public class MemberService {
         return getPlanById(username, planId);
     }
 
+    /**
+     * 임장 날 카카오톡 알림만 바꾼다. 갈 예정인 계획만 된다.
+     *
+     * <p>다시 켜면 보낸 기록을 비운다. 이미 알린 계획을 다시 켜도 그날이면 한 번 더
+     * 보낼 수 있게 하기 위해서다. 끄면 기록은 남겨 두고 보내지 않는다.
+     */
+    public Map<String, Object> setPlanNotify(String username, long planId, boolean on) {
+        if (!planNotifyColumnsReady()) {
+            throw new EstateController.NotReadyException(
+                    "NO_PLAN_NOTIFY", "임장 날 알림이 아직 준비되지 않았습니다.");
+        }
+        int changed = jdbc().update(
+                "update member.estate_visit_plan set"
+                        + " notify_kakao = ?,"
+                        + " kakao_notified_at = case when ? then null else kakao_notified_at end,"
+                        + " update_at = now()"
+                        + " where username = ? and plan_id = ? and plan_status = 'PLANNED'",
+                on, on, username, planId);
+        if (changed == 0) {
+            throw new EstateController.BadRequestException(
+                    "NO_PLAN", "갈 예정인 계획이 없습니다.");
+        }
+        return getPlanById(username, planId);
+    }
+
     public Map<String, Object> deletePlan(String username, long planId) {
         requirePlan();
         int removed = jdbc().update(
