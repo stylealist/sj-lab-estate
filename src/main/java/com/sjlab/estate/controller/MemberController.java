@@ -253,6 +253,53 @@ public class MemberController {
         return memberService.deleteReview(authClient.requireUsername(auth), aptSeq);
     }
 
+    // ── 임장 계획 ────────────────────────────────────────────────────────────
+
+    /**
+     * 가 볼 단지 목록. <b>가까운 날 먼저</b>다.
+     *
+     * @param status {@code PLANNED}·{@code DONE}·{@code CANCELED} 중 하나(없으면 전부)
+     * @param from   그 날짜부터(폰의 "오늘 갈 곳" 이 오늘을 넣어 부른다)
+     */
+    @GetMapping("/plans")
+    public Map<String, Object> plans(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String auth,
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) String from) {
+        return Map.of(
+                "items",
+                memberService.listPlans(authClient.requireUsername(auth), status, from));
+    }
+
+    /** 같은 단지·같은 날이면 덮어쓴다(계획을 하나 더 만들지 않는다). */
+    @PostMapping("/plans/{aptSeq}")
+    public Map<String, Object> savePlan(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String auth,
+            @PathVariable String aptSeq,
+            @RequestBody(required = false) Map<String, Object> body) {
+        return memberService.savePlan(
+                authClient.requireUsername(auth),
+                text(body, "property_type", "apt"),
+                aptSeq,
+                body);
+    }
+
+    /** 다녀옴·취소·되돌리기. 날짜·메모는 건드리지 않는다. */
+    @PutMapping("/plans/{planId}/status")
+    public Map<String, Object> updatePlanStatus(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String auth,
+            @PathVariable long planId,
+            @RequestBody(required = false) Map<String, Object> body) {
+        return memberService.updatePlanStatus(authClient.requireUsername(auth), planId, body);
+    }
+
+    @DeleteMapping("/plans/{planId}")
+    public Map<String, Object> deletePlan(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String auth,
+            @PathVariable long planId) {
+        return memberService.deletePlan(authClient.requireUsername(auth), planId);
+    }
+
     // ── 임장 사진·동영상 ─────────────────────────────────────────────────────
 
     /**

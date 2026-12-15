@@ -74,6 +74,10 @@ public class MemberService {
     private volatile boolean reviewExtraReady = false;
     private volatile long reviewExtraProbedAt = 0L;
 
+    /** 임장 계획 표(2026-12-15). 또 하나 느는 표라 역시 따로 확인한다. */
+    private volatile boolean planReady = false;
+    private volatile long planProbedAt = 0L;
+
     /**
      * <b>@Qualifier 를 빼지 말 것.</b> Spring Boot 는 DataSource 가 하나로 보이면
      * (실거래 쪽이 @Primary 다) 그 위에 {@code jdbcTemplate} 빈을 자동으로 하나 더 만든다.
@@ -125,6 +129,12 @@ public class MemberService {
           교통·학군·소음·관리·한 줄평·사진은 그대로 쓴다.
         */
         result.put("review_extra_ready", ready && reviewExtraColumnsReady());
+        /*
+          임장 계획도 **표가 하나 더 있는 기능**이라 따로 알린다
+          (`db/estate/estate_member_visit_plan.sql`, 2026-12-15). 없으면 화면이 계획 탭과
+          "가 볼 날 정하기" 만 숨기고 나머지는 그대로 쓴다.
+        */
+        result.put("plan_ready", ready && planTableReady());
         return result;
     }
 
@@ -307,6 +317,43 @@ public class MemberService {
             reviewExtraReady = false;
         }
         return reviewExtraReady;
+    }
+
+    /** 임장 계획 표가 있는지. 점수 표와 같은 규칙으로 확인한다. */
+    private boolean planTableReady() {
+        if (planReady) {
+            return true;
+        }
+        if (!tablesReady()) {
+            return false;
+        }
+        if (System.currentTimeMillis() - planProbedAt < PROBE_TTL_MS) {
+            return false;
+        }
+        planProbedAt = System.currentTimeMillis();
+        JdbcTemplate jdbcTemplate = jdbcProvider.getIfAvailable();
+        if (jdbcTemplate == null) {
+            return false;
+        }
+        try {
+            Integer found = jdbcTemplate.queryForObject(
+                    "select count(*) from information_schema.tables"
+                            + " where table_schema = 'member' and table_name = 'estate_visit_plan'",
+                    Integer.class);
+            planReady = found != null && found == 1;
+        } catch (RuntimeException e) {
+            log.info("임장 계획 표 확인 실패: {}", e.getClass().getSimpleName());
+            planReady = false;
+        }
+        return planReady;
+    }
+
+    private void requirePlan() {
+        if (!planTableReady()) {
+            throw new EstateController.NotReadyException(
+                    "NO_PLAN_TABLE",
+                    "임장 계획이 아직 준비되지 않았습니다(표를 만들어야 합니다).");
+        }
     }
 
     private void requireReviewFile() {
@@ -1276,6 +1323,221 @@ public class MemberService {
                     "INVALID_DATE", "다녀온 날은 YYYY-MM-DD 형식으로 보내 주세요.");
         }
         return text;
+    }
+
+    // ── 임장 계획 ────────────────────────────────────────────────────────────
+
+    /** 한 사람이 들고 다닐 수 있는 계획. 목록을 한 화면에서 훑을 수 있는 크기로 둔다. */
+    private static final int PLAN_MAX = 200;
+    private static final int PLAN_MEMO_MAX = 300;
+    private static final java.util.Set<String> PLAN_STATUSES =
+            java.util.Set.of("PLANNED", "DONE", "CANCELED");
+
+    /**
+     * 계획 목록. <b>가까운 날 먼저</b>다 — 이 화면을 여는 까닭이 "다음에 어디 가지" 라서
+     * 최근 고친 순(기록 목록의 규칙)으로 두면 쓸모가 없다.
+     *
+     * <p>단지 이름·좌표는 기록 목록과 <b>같은 방식</b>으로 빌려 온다(계획 표에 이름을 두지
+     * 않는다 — 단지 이름이 바뀌면 두 군데가 어긋난다).
+     *
+     * @param status {@code null} 이면 전부, 주면 그 상태만
+     * @param from   {@code null} 이면 전부, 주면 그 날짜부터(오늘 이후만 볼 때 쓴다)
+     */
+    public List<Map<String, Object>> listPlans(String username, String status, String from) {
+        requirePlan();
+        StringBuilder sql = new StringBuilder(
+                "select p.plan_id, p.apt_seq, p.property_type,"
+                        + "       to_char(p.plan_date, 'YYYY-MM-DD') as plan_date,"
+                        + "       p.plan_time, p.plan_status, p.memo,"
+                        + "       to_char(p.update_at, 'YYYY-MM-DD HH24:MI:SS') as update_at,"
+                        + "       coalesce(f.apt_nm, r.apt_nm, c.apt_nm) as apt_nm,"
+                        + "       coalesce(f.umd_nm, r.umd_nm, c.umd_nm) as umd_nm,"
+                        + "       coalesce(f.sgg_cd, r.sgg_cd, c.sgg_cd) as sgg_cd,"
+                        + "       (f.apt_seq is not null) as favorite,"
+                        + "       c.lon, c.lat"
+                        + "  from member.estate_visit_plan p"
+                        + "  left join member.estate_favorite f"
+                        + "    on f.username = p.username and f.apt_seq = p.apt_seq"
+                        + "  left join member.estate_recent r"
+                        + "    on r.username = p.username and r.apt_seq = p.apt_seq"
+                        + "  left join estate.apt_complex c on c.apt_seq = p.apt_seq"
+                        + " where p.username = ?");
+        List<Object> args = new ArrayList<>();
+        args.add(username);
+        if (StringUtils.hasText(status)) {
+            String wanted = status.trim().toUpperCase(java.util.Locale.ROOT);
+            if (!PLAN_STATUSES.contains(wanted)) {
+                throw new EstateController.BadRequestException(
+                        "INVALID_STATUS", "상태는 PLANNED · DONE · CANCELED 중 하나입니다.");
+            }
+            sql.append(" and p.plan_status = ?");
+            args.add(wanted);
+        }
+        if (StringUtils.hasText(from)) {
+            sql.append(" and p.plan_date >= cast(? as date)");
+            args.add(planDate(Map.of("plan_date", from), true));
+        }
+        sql.append(" order by p.plan_date, p.plan_time nulls last, p.plan_id limit ")
+                .append(PLAN_MAX);
+        return jdbc().queryForList(sql.toString(), args.toArray());
+    }
+
+    /**
+     * 계획을 쓰거나 고친다. <b>같은 단지·같은 날이면 덮어쓴다</b> — 날짜를 다시 고르는 것은
+     * "그날 간다" 를 고치는 일이지 계획을 하나 더 만드는 일이 아니다.
+     *
+     * <p>메모·임장 기록과 같은 규칙으로 <b>관심 단지에도 함께 담는다</b>(`ensureFavorite`).
+     * 가 보겠다고 날짜까지 정한 단지는 이미 관심이 있는 단지다.
+     */
+    public Map<String, Object> savePlan(
+            String username, String propertyType, String aptSeq, Map<String, Object> body) {
+        requirePlan();
+        if (!StringUtils.hasText(aptSeq)) {
+            throw new EstateController.BadRequestException("INVALID_APT_SEQ", "단지를 골라 주세요.");
+        }
+        String planDate = planDate(body, true);
+        String planTime = planTime(body);
+        String status = planStatus(body);
+        String memo = planMemo(body);
+
+        /*
+          **상한은 PLANNED 만 센다.** 다녀온 계획이 쌓였다고 새 계획을 막으면, 오래 쓴
+          사람일수록 기능을 못 쓰게 된다(관심 단지 상한과 다른 점이다).
+        */
+        Integer planned = jdbc().queryForObject(
+                "select count(*) from member.estate_visit_plan"
+                        + " where username = ? and plan_status = 'PLANNED'",
+                Integer.class, username);
+        boolean exists = jdbc().queryForObject(
+                "select count(*) from member.estate_visit_plan"
+                        + " where username = ? and apt_seq = ? and plan_date = cast(? as date)",
+                Integer.class, username, aptSeq, planDate) > 0;
+        if (!exists && planned != null && planned >= PLAN_MAX) {
+            throw new EstateController.BadRequestException(
+                    "PLAN_LIMIT", "갈 예정인 계획은 " + PLAN_MAX + "개까지 둘 수 있습니다.");
+        }
+
+        jdbc().update(
+                "insert into member.estate_visit_plan"
+                        + " (username, apt_seq, property_type, plan_date, plan_time, plan_status, memo)"
+                        + " values (?, ?, ?, cast(? as date), ?, ?, ?)"
+                        + " on conflict (username, apt_seq, plan_date) do update set"
+                        + "   property_type = excluded.property_type,"
+                        + "   plan_time     = excluded.plan_time,"
+                        + "   plan_status   = excluded.plan_status,"
+                        + "   memo          = excluded.memo,"
+                        + "   update_at     = now()",
+                username, aptSeq, propertyType, planDate, planTime, status, memo);
+        boolean kept = ensureFavorite(username, propertyType, aptSeq);
+        Map<String, Object> saved = new LinkedHashMap<>(getPlanRow(username, aptSeq, planDate));
+        saved.put("favorite_added", kept);
+        return saved;
+    }
+
+    /**
+     * 상태만 바꾼다(다녀옴·취소·되돌리기). 날짜·메모는 그대로 둔다 — 현장에서 누르는
+     * 단추라 다른 값까지 함께 보내게 하면 화면이 들고 있던 값으로 덮어쓸 수 있다.
+     */
+    public Map<String, Object> updatePlanStatus(
+            String username, long planId, Map<String, Object> body) {
+        requirePlan();
+        String status = planStatus(body);
+        int changed = jdbc().update(
+                "update member.estate_visit_plan set plan_status = ?, update_at = now()"
+                        + " where username = ? and plan_id = ?",
+                status, username, planId);
+        if (changed == 0) {
+            throw new EstateController.BadRequestException("NO_PLAN", "그 계획이 없습니다.");
+        }
+        return getPlanById(username, planId);
+    }
+
+    public Map<String, Object> deletePlan(String username, long planId) {
+        requirePlan();
+        int removed = jdbc().update(
+                "delete from member.estate_visit_plan where username = ? and plan_id = ?",
+                username, planId);
+        return Map.of("plan_id", planId, "removed", removed > 0);
+    }
+
+    private Map<String, Object> getPlanById(String username, long planId) {
+        List<Map<String, Object>> rows = jdbc().queryForList(
+                "select plan_id, apt_seq, property_type,"
+                        + "       to_char(plan_date, 'YYYY-MM-DD') as plan_date,"
+                        + "       plan_time, plan_status, memo,"
+                        + "       to_char(update_at, 'YYYY-MM-DD HH24:MI:SS') as update_at"
+                        + "  from member.estate_visit_plan where username = ? and plan_id = ?",
+                username, planId);
+        if (rows.isEmpty()) {
+            throw new EstateController.BadRequestException("NO_PLAN", "그 계획이 없습니다.");
+        }
+        return rows.get(0);
+    }
+
+    private Map<String, Object> getPlanRow(String username, String aptSeq, String planDate) {
+        List<Map<String, Object>> rows = jdbc().queryForList(
+                "select plan_id, apt_seq, property_type,"
+                        + "       to_char(plan_date, 'YYYY-MM-DD') as plan_date,"
+                        + "       plan_time, plan_status, memo,"
+                        + "       to_char(update_at, 'YYYY-MM-DD HH24:MI:SS') as update_at"
+                        + "  from member.estate_visit_plan"
+                        + " where username = ? and apt_seq = ? and plan_date = cast(? as date)",
+                username, aptSeq, planDate);
+        return rows.isEmpty() ? Map.of("apt_seq", aptSeq, "plan_date", planDate) : rows.get(0);
+    }
+
+    /** 가 볼 날. 임장 기록의 다녀온 날과 달리 <b>필수</b>다(날짜 없는 계획은 관심과 같다). */
+    private String planDate(Map<String, Object> body, boolean required) {
+        Object raw = body == null ? null : body.get("plan_date");
+        String text = raw == null ? "" : String.valueOf(raw).trim();
+        if (text.isEmpty()) {
+            if (required) {
+                throw new EstateController.BadRequestException(
+                        "MISSING_PLAN_DATE", "가 볼 날을 골라 주세요.");
+            }
+            return null;
+        }
+        if (!text.matches("\\d{4}-\\d{2}-\\d{2}")) {
+            throw new EstateController.BadRequestException(
+                    "INVALID_DATE", "가 볼 날은 YYYY-MM-DD 형식으로 보내 주세요.");
+        }
+        return text;
+    }
+
+    private String planTime(Map<String, Object> body) {
+        Object raw = body == null ? null : body.get("plan_time");
+        String text = raw == null ? "" : String.valueOf(raw).trim();
+        if (text.isEmpty()) {
+            return null;
+        }
+        if (!text.matches("([01][0-9]|2[0-3]):[0-5][0-9]")) {
+            throw new EstateController.BadRequestException(
+                    "INVALID_TIME", "시간은 14:30 형식으로 보내 주세요.");
+        }
+        return text;
+    }
+
+    private String planStatus(Map<String, Object> body) {
+        Object raw = body == null ? null : body.get("plan_status");
+        String text = raw == null ? "" : String.valueOf(raw).trim().toUpperCase(java.util.Locale.ROOT);
+        if (text.isEmpty()) {
+            return "PLANNED";
+        }
+        if (!PLAN_STATUSES.contains(text)) {
+            throw new EstateController.BadRequestException(
+                    "INVALID_STATUS", "상태는 PLANNED · DONE · CANCELED 중 하나입니다.");
+        }
+        return text;
+    }
+
+    private String planMemo(Map<String, Object> body) {
+        Object raw = body == null ? null : body.get("memo");
+        String text = raw == null ? "" : String.valueOf(raw).trim();
+        if (text.length() > PLAN_MEMO_MAX) {
+            throw new EstateController.BadRequestException(
+                    "MEMO_TOO_LONG", "메모는 " + PLAN_MEMO_MAX + "자까지 쓸 수 있습니다.");
+        }
+        return StringUtils.hasText(text) ? text : null;
     }
 
     // ── 임장 사진·동영상 ─────────────────────────────────────────────────────
