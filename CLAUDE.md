@@ -470,7 +470,7 @@ name, info, lon, lat}]}`.
 | `GET /member/notes`, `GET`·`PUT`·`DELETE /member/notes/{aptSeq}` | 메모 |
 | `GET /member/reviews`, `GET`·`PUT`·`DELETE /member/reviews/{aptSeq}` | 임장 체크리스트(점수·방문일·한 줄평) |
 | `POST`·`GET /member/reviews/{aptSeq}/files`, `GET`·`DELETE .../files/{fileId}` | 임장 사진·동영상 |
-| `GET /member/plans?status=&from=` · `POST /member/plans/{aptSeq}` | 임장 계획 목록 · 쓰기(같은 날이면 덮어씀) |
+| `GET /member/plans?status=&from=` · `POST /member/plans/{aptSeq}` | 임장 계획 목록 · 쓰기(같은 날이면 덮어씀). 본문 `notify_kakao` 는 임장 날 알림 |
 | `PUT /member/plans/{planId}/status` · `DELETE /member/plans/{planId}` | 다녀옴·취소·되돌림 · 지우기 |
 
 - **임장 체크리스트는 "비교" 를 위해 있습니다**(2026-12-01, `member.estate_review`). 메모는 자유
@@ -547,6 +547,14 @@ name, info, lon, lat}]}`.
   - 메모·임장과 같은 규칙으로 **관심 단지에도 함께 담습니다**(`ensureFavorite`).
   - 단지 이름·좌표는 기록 목록과 **같은 방식**으로 빌려 옵니다(계획 표에 이름을 두지 않습니다).
   - **회원 데이터라 공개 API 에는 열지 않습니다**(관심·메모·임장과 같은 판단).
+  - **임장 날 카카오톡 알림**(2026-12-15). 저장할 때 `notify_kakao: true` 인 계획만, 가 볼 날
+    그 시각(없으면 그날)에 나와의 채팅으로 한 번 보냅니다. 칸은 `notify_kakao`·
+    `kakao_notified_at`(`sj-lab/db/estate/estate_member_visit_plan_kakao.sql`, **2026-12-15 실행 완료**).
+    둘 다 있어야 `planNotifyColumnsReady()` 가 참이고, 없으면 계획 저장은 그대로 두고
+    `GET /member/kakao/status` 가 `visit_notify_ready:false` 로 답합니다. 시각을 바꾸거나
+    알림을 다시 켜면 `kakao_notified_at` 을 비웁니다. 메모만 고치면 비우지 않습니다.
+    감시는 `KakaoNotifyService.watchVisitPlans`(약 30분, 첫 실행은 기동 2분 뒤)이고
+    한국 시간으로 날을 비교합니다. 쪽지 본문은 `visitText`(`KakaoVisitTextTest`).
 - **누구인지는 토큰으로만 정합니다.** 본문·쿼리의 계정 이름을 믿으면 남의 즐겨찾기를 아무나 읽고
   고칠 수 있습니다. 확인은 `sj-lab-authserver` 의 `GET /auth/me` 에 위임하고(`AuthClient`),
   **토큰 → 계정을 60초 기억**합니다 — 화면 하나가 목록·메모·최근 본 단지를 잇따라 부르는데
@@ -667,9 +675,10 @@ name, info, lon, lat}]}`.
 보냅니다.** 연결 단추를 마이페이지에만 두었더니 **목표가를 정하는 사람이 그런 기능이 있는
 줄도 모르고** 지나갔습니다.
 
-- 지금 그 자리는 **목표가 쪽지**(`FavoriteBar`)입니다. 쪽지를 열면 `GET /member/kakao/status`
-  를 한 번 묻고 — 연결됨이면 "카카오톡으로도 알려 드립니다" 한 줄, 아니면
-  **"카카오톡으로도 받기"** 단추를 그립니다.
+- 지금 그 자리는 **목표가 쪽지**(`FavoriteBar`)와 **임장 계획 창**(`VisitPlans.js`)입니다.
+  쪽지를 열면 `GET /member/kakao/status` 를 한 번 묻고 — 연결됨이면 알림이 간다는 한 줄
+  (임장 계획은 체크), 아니면 **"카카오톡으로도 받기"** 단추를 그립니다. 임장 계획은
+  `visit_notify_ready` 가 참일 때만 그 줄을 그립니다.
 - **동의 화면 주소는 화면이 조립하지 않습니다.** `GET /member/kakao/authorize-url` 로 받습니다
   — 앱 키와 동의항목 이름이 화면 코드에 박히면 키를 바꿀 때 화면까지 다시 배포해야 합니다.
   프론트의 `startKakaoLink()` 한 곳만 쓰도록 모아 두었습니다.

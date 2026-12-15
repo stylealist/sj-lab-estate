@@ -79,6 +79,13 @@ public class MemberService {
     private volatile long planProbedAt = 0L;
 
     /**
+     * 임장 날 카카오 알림 칸 2개(2026-12-15). 계획 표가 있어도 이 칸이 없으면
+     * 알림만 꺼진다. 이미 저장해 둔 계획이 갑자기 쪽지를 보내면 안 된다.
+     */
+    private volatile boolean planNotifyReady = false;
+    private volatile long planNotifyProbedAt = 0L;
+
+    /**
      * <b>@Qualifier 를 빼지 말 것.</b> Spring Boot 는 DataSource 가 하나로 보이면
      * (실거래 쪽이 @Primary 다) 그 위에 {@code jdbcTemplate} 빈을 자동으로 하나 더 만든다.
      * 이름을 집어 주지 않으면 후보가 둘이라 {@code getIfAvailable()} 이 그냥 null 을 돌려주고,
@@ -346,6 +353,51 @@ public class MemberService {
             planReady = false;
         }
         return planReady;
+    }
+
+    /**
+     * 임장 날 카카오 알림 칸이 <b>둘 다</b> 있는지.
+     *
+     * <p>하나만 있으면 질의가 오류라 둘을 함께 센다. 없으면 계획 기능은 그대로 두고
+     * 알림만 끈다.
+     */
+    public boolean planNotifyColumnsReady() {
+        if (planNotifyReady) {
+            return true;
+        }
+        if (!planTableReady()) {
+            return false;
+        }
+        if (System.currentTimeMillis() - planNotifyProbedAt < PROBE_TTL_MS) {
+            return false;
+        }
+        planNotifyProbedAt = System.currentTimeMillis();
+        JdbcTemplate jdbcTemplate = jdbcProvider.getIfAvailable();
+        if (jdbcTemplate == null) {
+            return false;
+        }
+        try {
+            Integer found = jdbcTemplate.queryForObject(
+                    "select count(*) from information_schema.columns"
+                            + " where table_schema = 'member' and table_name = 'estate_visit_plan'"
+                            + "   and column_name in ('notify_kakao', 'kakao_notified_at')",
+                    Integer.class);
+            planNotifyReady = found != null && found == 2;
+        } catch (RuntimeException e) {
+            log.info("임장 알림 칸 확인 실패: {}", e.getClass().getSimpleName());
+            planNotifyReady = false;
+        }
+        return planNotifyReady;
+    }
+
+    /**
+     * 목록 질의에 붙일 알림 칸. 칸이 없으면 {@code false} 로 채워 목록 전체가 깨지지 않게 한다.
+     */
+    private String planNotifyExpr(String prefix) {
+        if (!planNotifyColumnsReady()) {
+            return "false as notify_kakao";
+        }
+        return (prefix == null || prefix.isEmpty() ? "notify_kakao" : prefix + ".notify_kakao");
     }
 
     private void requirePlan() {
@@ -1348,7 +1400,7 @@ public class MemberService {
         StringBuilder sql = new StringBuilder(
                 "select p.plan_id, p.apt_seq, p.property_type,"
                         + "       to_char(p.plan_date, 'YYYY-MM-DD') as plan_date,"
-                        + "       p.plan_time, p.plan_status, p.memo,"
+                        + "       p.plan_time, p.plan_status, p.memo, " + planNotifyExpr("p") + ","
                         + "       to_char(p.update_at, 'YYYY-MM-DD HH24:MI:SS') as update_at,"
                         + "       coalesce(f.apt_nm, r.apt_nm, c.apt_nm) as apt_nm,"
                         + "       coalesce(f.umd_nm, r.umd_nm, c.umd_nm) as umd_nm,"
@@ -1399,6 +1451,7 @@ public class MemberService {
         String planTime = planTime(body);
         String status = planStatus(body);
         String memo = planMemo(body);
+        boolean notify = notifyKakao(body) && planNotifyColumnsReady();
 
         /*
           **상한은 PLANNED 만 센다.** 다녀온 계획이 쌓였다고 새 계획을 막으면, 오래 쓴
@@ -1417,17 +1470,43 @@ public class MemberService {
                     "PLAN_LIMIT", "갈 예정인 계획은 " + PLAN_MAX + "개까지 둘 수 있습니다.");
         }
 
-        jdbc().update(
-                "insert into member.estate_visit_plan"
-                        + " (username, apt_seq, property_type, plan_date, plan_time, plan_status, memo)"
-                        + " values (?, ?, ?, cast(? as date), ?, ?, ?)"
-                        + " on conflict (username, apt_seq, plan_date) do update set"
-                        + "   property_type = excluded.property_type,"
-                        + "   plan_time     = excluded.plan_time,"
-                        + "   plan_status   = excluded.plan_status,"
-                        + "   memo          = excluded.memo,"
-                        + "   update_at     = now()",
-                username, aptSeq, propertyType, planDate, planTime, status, memo);
+        if (planNotifyColumnsReady()) {
+            /*
+              시각이 바뀌거나 알림을 다시 켜면 보낸 기록을 비운다. 메모만 고친 계획에
+              같은 쪽지를 또 보내지 않기 위해서다. 날짜를 바꾸면 키가 달라 새 행이다.
+            */
+            jdbc().update(
+                    "insert into member.estate_visit_plan"
+                            + " (username, apt_seq, property_type, plan_date, plan_time,"
+                            + "  plan_status, memo, notify_kakao)"
+                            + " values (?, ?, ?, cast(? as date), ?, ?, ?, ?)"
+                            + " on conflict (username, apt_seq, plan_date) do update set"
+                            + "   property_type = excluded.property_type,"
+                            + "   plan_time     = excluded.plan_time,"
+                            + "   plan_status   = excluded.plan_status,"
+                            + "   memo          = excluded.memo,"
+                            + "   notify_kakao  = excluded.notify_kakao,"
+                            + "   kakao_notified_at = case"
+                            + "     when member.estate_visit_plan.plan_time is distinct from excluded.plan_time"
+                            + "       or member.estate_visit_plan.notify_kakao is distinct from excluded.notify_kakao"
+                            + "     then null"
+                            + "     else member.estate_visit_plan.kakao_notified_at"
+                            + "   end,"
+                            + "   update_at     = now()",
+                    username, aptSeq, propertyType, planDate, planTime, status, memo, notify);
+        } else {
+            jdbc().update(
+                    "insert into member.estate_visit_plan"
+                            + " (username, apt_seq, property_type, plan_date, plan_time, plan_status, memo)"
+                            + " values (?, ?, ?, cast(? as date), ?, ?, ?)"
+                            + " on conflict (username, apt_seq, plan_date) do update set"
+                            + "   property_type = excluded.property_type,"
+                            + "   plan_time     = excluded.plan_time,"
+                            + "   plan_status   = excluded.plan_status,"
+                            + "   memo          = excluded.memo,"
+                            + "   update_at     = now()",
+                    username, aptSeq, propertyType, planDate, planTime, status, memo);
+        }
         boolean kept = ensureFavorite(username, propertyType, aptSeq);
         Map<String, Object> saved = new LinkedHashMap<>(getPlanRow(username, aptSeq, planDate));
         saved.put("favorite_added", kept);
@@ -1464,7 +1543,7 @@ public class MemberService {
         List<Map<String, Object>> rows = jdbc().queryForList(
                 "select plan_id, apt_seq, property_type,"
                         + "       to_char(plan_date, 'YYYY-MM-DD') as plan_date,"
-                        + "       plan_time, plan_status, memo,"
+                        + "       plan_time, plan_status, memo, " + planNotifyExpr("") + ","
                         + "       to_char(update_at, 'YYYY-MM-DD HH24:MI:SS') as update_at"
                         + "  from member.estate_visit_plan where username = ? and plan_id = ?",
                 username, planId);
@@ -1478,12 +1557,82 @@ public class MemberService {
         List<Map<String, Object>> rows = jdbc().queryForList(
                 "select plan_id, apt_seq, property_type,"
                         + "       to_char(plan_date, 'YYYY-MM-DD') as plan_date,"
-                        + "       plan_time, plan_status, memo,"
+                        + "       plan_time, plan_status, memo, " + planNotifyExpr("") + ","
                         + "       to_char(update_at, 'YYYY-MM-DD HH24:MI:SS') as update_at"
                         + "  from member.estate_visit_plan"
                         + " where username = ? and apt_seq = ? and plan_date = cast(? as date)",
                 username, aptSeq, planDate);
         return rows.isEmpty() ? Map.of("apt_seq", aptSeq, "plan_date", planDate) : rows.get(0);
+    }
+
+    /**
+     * 오늘 알려야 할 임장 계획. 한국 날짜가 가 볼 날과 같고, 시각이 없거나 그 시각이 지난
+     * 갈 예정만 고른다. 지난 날과 이미 보낸 계획은 빠진다.
+     *
+     * <p>카카오 연결이 켜진 사람만 조인한다. 칸이 없으면 빈 목록이다.
+     */
+    public List<Map<String, Object>> listPendingVisitAlerts(int limit) {
+        if (!planNotifyColumnsReady()) {
+            return List.of();
+        }
+        return jdbc().queryForList(
+                "select p.plan_id, p.username, p.apt_seq, p.memo, p.plan_time,"
+                        + "       to_char(p.plan_date, 'YYYY-MM-DD') as plan_date,"
+                        + "       coalesce(f.apt_nm, r.apt_nm, c.apt_nm, p.apt_seq) as apt_nm"
+                        + "  from member.estate_visit_plan p"
+                        + "  join member.estate_kakao k"
+                        + "    on k.username = p.username and k.enabled = true"
+                        + "  left join member.estate_favorite f"
+                        + "    on f.username = p.username and f.apt_seq = p.apt_seq"
+                        + "  left join member.estate_recent r"
+                        + "    on r.username = p.username and r.apt_seq = p.apt_seq"
+                        + "  left join estate.apt_complex c on c.apt_seq = p.apt_seq"
+                        + " where p.plan_status = 'PLANNED'"
+                        + "   and p.notify_kakao = true"
+                        + "   and p.kakao_notified_at is null"
+                        + "   and p.plan_date = (now() at time zone 'Asia/Seoul')::date"
+                        + "   and (p.plan_time is null"
+                        + "        or p.plan_time <= to_char(now() at time zone 'Asia/Seoul', 'HH24:MI'))"
+                        + " order by p.username, p.plan_time nulls first, p.plan_id"
+                        + " limit ?",
+                limit);
+    }
+
+    /**
+     * 보내기 전에 보낸 것으로 적는다. 이미 적혀 있으면 false 라 같은 쪽지가 두 번 가지 않는다.
+     */
+    public boolean claimVisitNotice(String username, long planId) {
+        if (!planNotifyColumnsReady() || planId <= 0) {
+            return false;
+        }
+        int changed = jdbc().update(
+                "update member.estate_visit_plan set kakao_notified_at = now()"
+                        + " where username = ? and plan_id = ?"
+                        + "   and plan_status = 'PLANNED'"
+                        + "   and notify_kakao = true"
+                        + "   and kakao_notified_at is null",
+                username, planId);
+        return changed > 0;
+    }
+
+    /** 보내기가 실패하면 기록을 비워 다음 감시에 다시 시도한다. */
+    public void releaseVisitNotice(String username, long planId) {
+        if (!planNotifyColumnsReady() || planId <= 0) {
+            return;
+        }
+        jdbc().update(
+                "update member.estate_visit_plan set kakao_notified_at = null"
+                        + " where username = ? and plan_id = ?",
+                username, planId);
+    }
+
+    /** 화면이 켠 계획만 알린다. 칸이 없거나 값이 없으면 끈다. */
+    private static boolean notifyKakao(Map<String, Object> body) {
+        Object raw = body == null ? null : body.get("notify_kakao");
+        if (raw instanceof Boolean on) {
+            return on;
+        }
+        return raw != null && "true".equalsIgnoreCase(String.valueOf(raw).trim());
     }
 
     /** 가 볼 날. 임장 기록의 다녀온 날과 달리 <b>필수</b>다(날짜 없는 계획은 관심과 같다). */

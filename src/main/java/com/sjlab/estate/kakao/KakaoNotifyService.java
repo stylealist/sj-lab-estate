@@ -77,6 +77,8 @@ public class KakaoNotifyService {
         result.put("configured", configured);
         // **새 거래 알림은 따로 켜진다**(컬럼 2개가 있어야 한다). 없으면 화면이 그 스위치만 숨긴다.
         result.put("new_deal_ready", ready && memberService.newDealColumnsReady());
+        // 임장 날 알림은 계획 표의 칸 2개가 있어야 한다. 없으면 계획 창이 그 줄만 숨긴다.
+        result.put("visit_notify_ready", memberService.planNotifyColumnsReady());
         if (!configured) {
             result.put("reason", "NOT_CONFIGURED");
             result.put("message", "카카오 앱 키가 설정되지 않아 카카오톡 알림을 쓸 수 없습니다.");
@@ -329,6 +331,113 @@ public class KakaoNotifyService {
             }
         }
         log.info("새 거래 카카오 알림: 사람 {}명 · 단지 {}곳 · 보냄 {}통", byUser.size(), pending.size(), sent);
+    }
+
+    /**
+     * 오늘 가기로 한 임장을 카카오톡으로 알린다(2026-12-15).
+     *
+     * <p>저장하는 순간에 보내지 않는다. 그날, 적어 둔 시각이 되면 한 번 보낸다. 시각이
+     * 없으면 그날 첫 감시에 보낸다. 지난 날과 이미 보낸 계획은 조회에서 빠진다.
+     *
+     * <p>같은 날 여러 곳이면 사람별로 한 통이다. 먼저 적고, 실패하면 전부 되돌린다.
+     */
+    @Scheduled(
+            initialDelayString = "${estate.kakao.visit-initial-delay-ms:120000}",
+            fixedDelayString = "${estate.kakao.watch-interval-ms:1800000}")
+    public void watchVisitPlans() {
+        if (!kakao.isConfigured() || !tableReady()) {
+            return;
+        }
+        List<Map<String, Object>> pending;
+        try {
+            pending = memberService.listPendingVisitAlerts(BATCH_MAX);
+        } catch (RuntimeException e) {
+            log.info("임장 계획 감시 조회 실패: {}", e.getClass().getSimpleName());
+            return;
+        }
+        if (pending.isEmpty()) {
+            return;
+        }
+        Map<String, List<Map<String, Object>>> byUser = new LinkedHashMap<>();
+        for (Map<String, Object> row : pending) {
+            byUser.computeIfAbsent(String.valueOf(row.get("username")), key -> new ArrayList<>())
+                    .add(row);
+        }
+        int sent = 0;
+        for (Map.Entry<String, List<Map<String, Object>>> entry : byUser.entrySet()) {
+            if (sendVisitDigest(entry.getKey(), entry.getValue())) {
+                sent++;
+            }
+        }
+        log.info("임장 계획 카카오 알림: 사람 {}명 · 일정 {}건 · 보냄 {}통", byUser.size(), pending.size(), sent);
+    }
+
+    /** 한 사람의 오늘 임장을 한 통으로. 적기 → 보내기 → (실패하면) 전부 되돌리기. */
+    private boolean sendVisitDigest(String username, List<Map<String, Object>> rows) {
+        List<Map<String, Object>> claimed = new ArrayList<>();
+        for (Map<String, Object> row : rows) {
+            if (claimed.size() >= DIGEST_MAX) {
+                break;
+            }
+            long planId = asLong(row.get("plan_id"));
+            if (memberService.claimVisitNotice(username, planId)) {
+                claimed.add(row);
+            }
+        }
+        if (claimed.isEmpty()) {
+            return false;
+        }
+        try {
+            kakao.sendMemo(
+                    accessTokenFor(username), visitText(claimed, rows.size()), siteUrl, "오늘 일정 보기");
+            markSent(username);
+            return true;
+        } catch (RuntimeException e) {
+            for (Map<String, Object> row : claimed) {
+                memberService.releaseVisitNotice(username, asLong(row.get("plan_id")));
+            }
+            if (e instanceof KakaoClient.KakaoException kakaoError) {
+                markFailed(username, kakaoError);
+                log.info("임장 계획 알림 실패 {}: {}", username, kakaoError.summary());
+            } else {
+                log.info("임장 계획 알림 실패 {}: {}", username, e.getClass().getSimpleName());
+            }
+            return false;
+        }
+    }
+
+    /**
+     * 임장 날 쪽지 본문. 단지 이름, 시각, 가서 볼 것만 적는다.
+     *
+     * <p>가서 볼 것이 길면 80자에서 자른다. 쪽지가 메모 전체가 되면 읽히지 않는다.
+     */
+    static String visitText(List<Map<String, Object>> rows, int total) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("📅 오늘 임장");
+        for (Map<String, Object> row : rows) {
+            String name = text(row.get("apt_nm"));
+            if (!StringUtils.hasText(name)) {
+                name = String.valueOf(row.get("apt_seq"));
+            }
+            sb.append("\n\n• ").append(name);
+            String time = text(row.get("plan_time"));
+            if (StringUtils.hasText(time)) {
+                sb.append(' ').append(time);
+            }
+            String memo = text(row.get("memo"));
+            if (StringUtils.hasText(memo)) {
+                String trimmed = memo.trim();
+                if (trimmed.length() > 80) {
+                    trimmed = trimmed.substring(0, 80) + "…";
+                }
+                sb.append('\n').append("  ").append(trimmed);
+            }
+        }
+        int rest = total - rows.size();
+        if (rest > 0) {
+            sb.append("\n외 ").append(rest).append("곳");
+        }
+        return sb.toString();
     }
 
     /** 한 사람에게 갈 한 통. 적기 → 보내기 → (실패하면) 전부 되돌리기. */
