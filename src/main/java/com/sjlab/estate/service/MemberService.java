@@ -8,6 +8,7 @@ import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.dao.DataAccessException;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -1230,9 +1231,45 @@ public class MemberService {
                         + "   update_at     = now()",
                 args.toArray());
         boolean kept = ensureFavorite(username, propertyType, aptSeq);
+        int planDone = markPlanVisited(username, aptSeq, visitDate);
         Map<String, Object> saved = getReview(username, aptSeq);
         saved.put("favorite_added", kept);
+        /* 화면이 이 값으로 "계획도 다녀옴으로 바꿨다" 를 알린다(0 이면 바뀐 계획이 없다) */
+        saved.put("plan_done", planDone);
         return saved;
+    }
+
+    /**
+     * 기록을 남기면 <b>그날 가기로 한 계획을 다녀옴으로 바꾼다</b>(2026-12-15).
+     *
+     * <p>계획과 기록이 이어지지 않아, 다녀와서 점수를 매긴 뒤에도 계획은 "갈 예정" 으로
+     * 남아 있었다. 그 줄의 "다녀옴" 을 따로 눌러야 했는데, <b>기록을 남긴 것보다 더 분명한
+     * 증거는 없다.</b>
+     *
+     * <p><b>날짜가 같은 계획만 바꾼다.</b> 가장 가까운 계획을 찾아 바꾸면 "12/20 에 가려다
+     * 비가 와서 못 갔고, 12/27 에 가서 기록을 남긴" 경우에 <b>가지 않은 계획까지</b>
+     * 다녀온 것이 된다. 날짜를 적지 않은 기록(=다녀온 날 모름)도 건드리지 않는다 —
+     * 어느 계획을 가리키는지 알 수 없다.
+     *
+     * <p>표가 없으면 아무 일도 하지 않는다(기록 저장은 그대로 끝난다).
+     *
+     * @return 다녀옴으로 바뀐 계획 수(보통 0 또는 1)
+     */
+    private int markPlanVisited(String username, String aptSeq, String visitDate) {
+        if (visitDate == null || !planTableReady()) return 0;
+        try {
+            return jdbc().update(
+                    "update member.estate_visit_plan"
+                            + "    set plan_status = 'DONE', update_at = now()"
+                            + "  where username = ? and apt_seq = ?"
+                            + "    and plan_date = cast(? as date)"
+                            + "    and plan_status = 'PLANNED'",
+                    username, aptSeq, visitDate);
+        } catch (DataAccessException e) {
+            /* 계획을 못 바꿔도 기록은 남아야 한다 — 이것은 곁들이는 일이다 */
+            log.warn("임장 계획을 다녀옴으로 바꾸지 못했습니다: {}", e.getMessage());
+            return 0;
+        }
     }
 
     /**
