@@ -473,6 +473,7 @@ name, info, lon, lat}]}`.
 | `GET /member/plans?status=&from=` · `POST /member/plans/{aptSeq}` | 임장 계획 목록 · 쓰기(같은 날이면 덮어씀). 본문 `notify_kakao` 는 임장 날 알림 |
 | `PUT /member/plans/{planId}/status` · `DELETE /member/plans/{planId}` | 다녀옴·취소·되돌림 · 지우기 |
 | `PUT /member/plans/{planId}/notify` | 임장 날 카카오톡 알림만 켜기·끄기(갈 예정만, 다시 켜면 보낸 기록을 비움) |
+| `GET /member/route/status` · `POST /member/route` | 임장 동선의 실제 길(걷기 · 차, TMAP 중계). 아래 "임장 동선 길찾기" |
 
 - **임장 체크리스트는 "비교" 를 위해 있습니다**(2026-12-01, `member.estate_review`). 메모는 자유
   글이라 단지끼리 견줄 수 없어, 교통·학군·소음·관리를 1~5 로 매깁니다.
@@ -776,6 +777,50 @@ POST https://kauth.kakao.com/oauth/token
   401 invalid_client (KOE010) → 설정이 아직 틀렸다
   400 invalid_grant  (KOE320) → 설정은 통과. 진짜 code 면 성공한다
 ```
+
+### 임장 동선 길찾기 (2026-12-16 추가)
+
+같은 날 임장 동선의 **실제 길(걷기 · 차)** 을 TMAP(SK open API)에 대신 묻습니다.
+경로는 `/member/route/**`(`RouteController` → `route.RouteService` → `route.TmapClient`).
+
+| 경로 | 하는 일 |
+|---|---|
+| `GET /member/route/status` | 키가 있는지(`ready`) · 방법(`walk`·`car`) · 한 번에 받는 곳 수. **로그인 불필요** |
+| `POST /member/route` | 본문 `{"mode": "walk"\|"car", "stops": [{"lon", "lat"}, ...]}`(돌 순서대로). 구간별 `ok` · `distance_m` · `time_s` · `path`([경도, 위도] 목록), 차는 `taxi_fare`. 합계 `total_distance_m` · `total_time_s`, 모든 구간이 됐는지 `complete` |
+
+- **키는 환경변수로만 받습니다**(`TMAP_APP_KEY`). 이 저장소는 public 입니다. 없으면
+  `/status` 가 `ready:false` 이고 `POST` 는 503(`NOT_CONFIGURED`), 화면은 직선거리로 보여 줍니다.
+  기동을 막지 않습니다(카카오 키와 같은 규칙). 운영 Secret 은 `tmap-credentials`.
+- **로그인한 사람만 부릅니다**(회원 경로 아래에 둔 까닭). 길찾기는 외부 서비스의 하루
+  한도를 쓰는 일이라 아무나 두드리면 모두의 한도가 사라집니다. **공개 API 에도 열지 않습니다.**
+- **순서는 바꾸지 않습니다.** 순서는 화면(`visitRoute.js`)이 시각과 거리로 정했습니다.
+  여기서는 이웃한 두 곳마다 한 번씩 묻습니다(경유지 API 를 쓰지 않은 까닭: 걷기 경유지는
+  5곳까지라 하고, 구간마다 물어야 구간별 시간을 바로 얻습니다).
+- **한도를 지키는 장치**
+  - 같은 두 점(소수 다섯째 자리) · 같은 방법은 **10분 동안 다시 묻지 않습니다**(메모리,
+    최대 2,000구간). TMAP 약관이 받은 길을 24시간 넘게 저장하지 못하게 하므로 **DB 에 넣지
+    않습니다.**
+  - **한 사람 하루 200구간**(새로 묻는 것만 셉니다. 날이 바뀌면 비웁니다). 서버가 여러 대면
+    대마다 따로 세므로 정확한 상한이 아니라 막무가내로 누르는 것을 막는 장치입니다.
+  - 한 번에 **10곳**, **국내 좌표만**(경도 124~132 · 위도 33~39) 받습니다.
+- **구간 하나가 실패해도 나머지를 돌려줍니다** — 그 구간은 `ok:false` + `reason`
+  (`NO_ROUTE` · `QUOTA_EXCEEDED` · `KEY_REJECTED` · `UPSTREAM_ERROR` · `USER_LIMIT`).
+  화면이 그 구간만 직선으로 그립니다.
+- **응답 읽기는 넓게 합니다**(`TmapClient.parse`). 두 API 모두 GeoJSON 이고 합계는 출발점
+  Point 의 `totalDistance`·`totalTime` 인데, 문서마다 숫자가 문자열로 오기도 해 **처음 나오는
+  값을 숫자든 글자든** 읽습니다. 길은 LineString 좌표를 모두 이어 붙이고 이어지는 자리의
+  같은 점은 하나만 남깁니다. 한 구간 300점을 넘으면 고르게 덜어 냅니다(처음 · 끝은 남김).
+  시험은 `TmapParseTest`(키 없이 돕니다).
+- **키를 로그에 찍지 마세요.** 실패는 HTTP 상태까지만 남깁니다. 시간 제한은 연결 3초 ·
+  읽기 8초입니다(로그인 확인용 `RestTemplate` 과 따로 둡니다).
+- 주소는 설정으로 바꿀 수 있습니다(`TMAP_WALK_URL` · `TMAP_CAR_URL`). 기본은
+  `https://apis.openapi.sk.com/tmap/routes/pedestrian?version=1&format=json` ·
+  `https://apis.openapi.sk.com/tmap/routes?version=1&format=json`.
+- **실제 키로 확인했습니다**(2026-12-16 로컬). 위 두 주소 · 요청 본문 그대로 걷기 · 차 모두
+  200 이고, 합계는 첫 피처의 `totalDistance`·`totalTime`(차는 `taxiFare` 도)에 숫자로 왔습니다.
+  도곡렉슬 → 래미안대치팰리스 → 은마가 걸어서 2,089m · 1,798초, 차로 2,877m · 834초였고
+  구간마다 길 점이 30~78개 왔습니다. 첫 호출 0.2~0.65초, 같은 호출을 다시 하면 10ms 입니다.
+  결과에 거리·시간이 빠지면 `NO_ROUTE` 가 나니, 주소를 바꿀 때는 이 숫자부터 볼 것.
 
 ## 현재 범위와 남은 작업
 

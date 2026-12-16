@@ -1,0 +1,60 @@
+package com.sjlab.estate.controller;
+
+import com.sjlab.estate.auth.AuthClient;
+import com.sjlab.estate.route.RouteService;
+import java.util.List;
+import java.util.Map;
+import org.springframework.http.HttpHeaders;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+/**
+ * 임장 동선의 실제 길(2026-12-16) — {@code /estate/member/route/**}.
+ *
+ * <p><b>회원 경로 아래에 둔다.</b> 길찾기는 외부 서비스의 하루 한도를 쓰는 일이라, 로그인한
+ * 사람만 부를 수 있게 해서 한도를 지킨다(로그인 없이 열면 누구나 두드려 한도를 다 쓸 수 있다).
+ * 공개 API 에도 열지 않는다 — 같은 까닭이다.
+ *
+ * <p>{@code /status} 만 로그인 없이 부를 수 있다(화면이 "실제 길" 을 보여 줄지 먼저 정한다).
+ */
+@RestController
+@RequestMapping("/member/route")
+public class RouteController {
+
+    private final RouteService routeService;
+    private final AuthClient authClient;
+
+    public RouteController(RouteService routeService, AuthClient authClient) {
+        this.routeService = routeService;
+        this.authClient = authClient;
+    }
+
+    @GetMapping("/status")
+    public Map<String, Object> status() {
+        return routeService.status();
+    }
+
+    /**
+     * 본문: {@code {"mode": "walk"|"car", "stops": [{"lon": .., "lat": ..}, ...]}} — 돌 순서대로.
+     */
+    @PostMapping
+    @SuppressWarnings("unchecked")
+    public Map<String, Object> route(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String auth,
+            @RequestBody Map<String, Object> body) {
+        String username = authClient.requireUsername(auth);
+        Object mode = body == null ? null : body.get("mode");
+        Object stops = body == null ? null : body.get("stops");
+        if (!(stops instanceof List<?>)) {
+            throw new EstateController.BadRequestException("MISSING_PARAMETER", "stops 는 필수입니다.");
+        }
+        return routeService.route(
+                username,
+                mode == null ? "" : String.valueOf(mode),
+                (List<Map<String, Object>>) stops);
+    }
+}
