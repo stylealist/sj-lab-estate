@@ -75,6 +75,10 @@ public class MemberService {
     private volatile boolean reviewExtraReady = false;
     private volatile long reviewExtraProbedAt = 0L;
 
+    /** 호가·중개사 칸(2026-12-16). 나중에 더한 칸이라 또 따로 확인한다. */
+    private volatile boolean reviewAskingReady = false;
+    private volatile long reviewAskingProbedAt = 0L;
+
     /** 임장 계획 표(2026-12-15). 또 하나 느는 표라 역시 따로 확인한다. */
     private volatile boolean planReady = false;
     private volatile long planProbedAt = 0L;
@@ -143,6 +147,12 @@ public class MemberService {
           "가 볼 날 정하기" 만 숨기고 나머지는 그대로 쓴다.
         */
         result.put("plan_ready", ready && planTableReady());
+        /*
+          호가·중개사도 **나중에 더한 칸**이라 또 따로 알린다
+          (`db/estate/estate_member_review_asking.sql`, 2026-12-16). 없으면 화면이
+          호가 영역만 숨기고 점수·한 줄평·사진·비교는 그대로 쓴다.
+        */
+        result.put("review_asking_ready", ready && reviewAskingColumnsReady());
         return result;
     }
 
@@ -260,6 +270,40 @@ public class MemberService {
             reviewReady = false;
         }
         return reviewReady;
+    }
+
+    /**
+     * 호가·중개사 칸이 <b>다섯 개 다</b> 있는지. 일부만 있는 상태로 질의하면 임장 기록
+     * 목록 전체가 오류다(주차 칸에서 겪은 것과 같은 규칙).
+     */
+    private boolean reviewAskingColumnsReady() {
+        if (reviewAskingReady) {
+            return true;
+        }
+        if (!tablesReady()) {
+            return false;
+        }
+        if (System.currentTimeMillis() - reviewAskingProbedAt < PROBE_TTL_MS) {
+            return false;
+        }
+        reviewAskingProbedAt = System.currentTimeMillis();
+        JdbcTemplate jdbcTemplate = jdbcProvider.getIfAvailable();
+        if (jdbcTemplate == null) {
+            return false;
+        }
+        try {
+            Integer found = jdbcTemplate.queryForObject(
+                    "select count(*) from information_schema.columns"
+                            + " where table_schema = 'member' and table_name = 'estate_review'"
+                            + "   and column_name in ('asking_price', 'asking_pyeong',"
+                            + "                       'agent_nm', 'agent_tel', 'agent_memo')",
+                    Integer.class);
+            reviewAskingReady = found != null && found == 5;
+        } catch (RuntimeException e) {
+            log.info("호가 칸 확인 실패: {}", e.getClass().getSimpleName());
+            reviewAskingReady = false;
+        }
+        return reviewAskingReady;
     }
 
     /** 임장 사진·동영상 표가 있는지. 점수 표와 같은 규칙으로 확인한다. */
@@ -1179,6 +1223,19 @@ public class MemberService {
             anyScore = anyScore || value != null;
         }
         String visitDate = reviewVisitDate(body);
+        /*
+          호가·중개사(2026-12-16). **칸이 없는 DB 에서는 아예 읽지 않는다** — 읽어 두고
+          버리면 사람은 적었는데 아무 말 없이 사라진다. 화면이 그 영역을 숨기므로 값도 오지 않는다.
+        */
+        boolean askingReady = reviewAskingColumnsReady();
+        Long askingPrice = askingReady ? reviewAskingPrice(body) : null;
+        Integer askingPyeong = askingReady ? reviewAskingPyeong(body) : null;
+        String agentNm = askingReady ? reviewText(body, "agent_nm", 60, "AGENT_NM_TOO_LONG") : null;
+        String agentTel = askingReady ? reviewText(body, "agent_tel", 30, "AGENT_TEL_TOO_LONG") : null;
+        String agentMemo = askingReady ? reviewText(body, "agent_memo", 300, "AGENT_MEMO_TOO_LONG") : null;
+        boolean anyAsking = askingPrice != null || askingPyeong != null
+                || StringUtils.hasText(agentNm) || StringUtils.hasText(agentTel)
+                || StringUtils.hasText(agentMemo);
         Object remarkRaw = body == null ? null : body.get("remark");
         String remark = remarkRaw == null ? "" : String.valueOf(remarkRaw).trim();
         if (remark.length() > REVIEW_REMARK_MAX) {
@@ -1191,7 +1248,7 @@ public class MemberService {
            행이 사라지는데, 그때 사진까지 함께 사라지면 "지운 적 없는 것" 이 없어진다.
            첨부를 포함해 정말 아무것도 없을 때만 지운다.
          */
-        if (!anyScore && visitDate == null && !StringUtils.hasText(remark)
+        if (!anyScore && visitDate == null && !StringUtils.hasText(remark) && !anyAsking
                 && countReviewFiles(username, aptSeq) == 0) {
             jdbc().update("delete from member.estate_review where username = ? and apt_seq = ?",
                     username, aptSeq);
@@ -1210,12 +1267,31 @@ public class MemberService {
             vals.append("?, ");
             sets.append("  ").append(key).append(" = excluded.").append(key).append(",");
         }
+        /*
+          호가 칸도 **같은 방식으로 문장에 끼운다**(칸이 없으면 통째로 빠진다). 점수처럼
+          목록 한 곳에서 꺼내 쓰므로 칸을 더할 때 세 군데(칸·값·갱신)가 어긋나지 않는다.
+        */
+        java.util.List<String> askingCols = askingReady
+                ? java.util.List.of("asking_price", "asking_pyeong", "agent_nm", "agent_tel", "agent_memo")
+                : java.util.List.<String>of();
+        for (String key : askingCols) {
+            cols.append(key).append(", ");
+            vals.append("?, ");
+            sets.append("  ").append(key).append(" = excluded.").append(key).append(",");
+        }
         java.util.List<Object> args = new ArrayList<>();
         args.add(username);
         args.add(aptSeq);
         args.add(propertyType);
         for (String key : columns) {
             args.add(scores.get(key));
+        }
+        if (askingReady) {
+            args.add(askingPrice);
+            args.add(askingPyeong);
+            args.add(StringUtils.hasText(agentNm) ? agentNm : null);
+            args.add(StringUtils.hasText(agentTel) ? agentTel : null);
+            args.add(StringUtils.hasText(agentMemo) ? agentMemo : null);
         }
         args.add(visitDate);
         args.add(StringUtils.hasText(remark) ? remark : null);
@@ -1365,12 +1441,91 @@ public class MemberService {
             sum.append(" + coalesce(v.").append(key).append(", 0)");
             cnt.append(" + (case when v.").append(key).append(" is null then 0 else 1 end)");
         }
+        /*
+          호가·중개사는 **칸이 있을 때만** 읽는다(2026-12-16). 없는 칸을 적으면 목록 전체가
+          오류라 임장 기록이 통째로 안 보인다 — 주차 칸과 같은 규칙이다.
+        */
+        String asking = reviewAskingColumnsReady()
+                ? " v.asking_price, v.asking_pyeong, v.agent_nm, v.agent_tel, v.agent_memo,"
+                : "";
         return "v.apt_seq, v.property_type,"
                 + picked
+                + asking
                 + " to_char(v.visit_date, 'YYYY-MM-DD') as visit_date, v.remark,"
                 + " round(((0" + sum + ")::numeric) / nullif(0" + cnt + ", 0), 1) as score_avg,"
                 + " to_char(v.update_at, 'YYYY-MM-DD HH24:MI:SS') as update_at,"
                 + " true as saved";
+    }
+
+    /** 호가 상한. 1조(만원 단위로 1억)다 — 자릿수를 잘못 넣은 값을 걸러 낸다. */
+    private static final long ASKING_PRICE_MAX = 100_000_000L;
+    private static final int ASKING_PYEONG_MAX = 200;
+
+    /**
+     * 중개사에게 들은 호가(만원). 비우면 null 로 지운다.
+     *
+     * <p><b>0 은 지움으로 받는다</b> — 화면에서 칸을 비우면 0 이나 빈 글자가 오는데,
+     * 0 을 그대로 넣으면 "0원에 나왔다" 라는 틀린 정보가 쌓인다.
+     */
+    private Long reviewAskingPrice(Map<String, Object> body) {
+        if (body == null || body.get("asking_price") == null) {
+            return null;
+        }
+        String text = String.valueOf(body.get("asking_price")).trim().replace(",", "");
+        if (text.isEmpty() || "0".equals(text)) {
+            return null;
+        }
+        long value;
+        try {
+            value = Long.parseLong(text);
+        } catch (NumberFormatException e) {
+            throw new EstateController.BadRequestException(
+                    "INVALID_ASKING_PRICE", "호가는 숫자로 적습니다(만원 단위).");
+        }
+        if (value <= 0 || value > ASKING_PRICE_MAX) {
+            throw new EstateController.BadRequestException(
+                    "INVALID_ASKING_PRICE", "호가는 1만원에서 1조 사이로 적습니다.");
+        }
+        return value;
+    }
+
+    /**
+     * 그 호가가 몇 평짜리인지(분양 평형).
+     *
+     * <p><b>평형 없는 호가는 비교할 수 없다</b> — 한 단지에 24평·34평이 있어 금액만으로는
+     * 어느 쪽 값인지 알 수 없다. 다만 <b>필수로 막지는 않는다</b>(듣고 온 값을 적는 자리라,
+     * 평형을 못 들었다고 호가까지 못 적게 하면 적을 것이 없어진다).
+     */
+    private Integer reviewAskingPyeong(Map<String, Object> body) {
+        if (body == null || body.get("asking_pyeong") == null) {
+            return null;
+        }
+        String text = String.valueOf(body.get("asking_pyeong")).trim();
+        if (text.isEmpty() || "0".equals(text)) {
+            return null;
+        }
+        int value;
+        try {
+            value = Integer.parseInt(text);
+        } catch (NumberFormatException e) {
+            throw new EstateController.BadRequestException(
+                    "INVALID_ASKING_PYEONG", "평형은 숫자로 적습니다.");
+        }
+        if (value <= 0 || value > ASKING_PYEONG_MAX) {
+            throw new EstateController.BadRequestException(
+                    "INVALID_ASKING_PYEONG", "평형은 1~" + ASKING_PYEONG_MAX + " 사이로 적습니다.");
+        }
+        return value;
+    }
+
+    /** 글자 한 칸. 길이를 넘으면 400 — 잘라서 저장하면 적은 사람이 모른다. */
+    private String reviewText(Map<String, Object> body, String key, int max, String code) {
+        Object raw = body == null ? null : body.get(key);
+        String text = raw == null ? "" : String.valueOf(raw).trim();
+        if (text.length() > max) {
+            throw new EstateController.BadRequestException(code, "이 칸은 " + max + "자까지 적습니다.");
+        }
+        return text;
     }
 
     /** 점수 한 칸. 1~5 밖이면 400 — 화면 버그를 조용히 저장하지 않는다. */
@@ -1489,6 +1644,14 @@ public class MemberService {
         String status = planStatus(body);
         String memo = planMemo(body);
         boolean notify = notifyKakao(body) && planNotifyColumnsReady();
+        /*
+          **고치는 중이면 그 계획의 번호를 함께 받는다**(2026-12-16). 이 질의는
+          (사람 · 단지 · 날짜)가 같으면 덮어쓰므로, **날짜를 바꾼 경우에는 새 행이 생기고
+          옛 행이 그대로 남는다** — 쓰는 사람에게는 고쳤는데 계획이 둘로 보인다. 번호를
+          받아 두고 날짜가 옮겨 갔으면 옛 행을 지운다.
+        */
+        long fromPlanId = fromPlanId(body);
+        Map<String, Object> from = fromPlanId > 0 ? findPlanOrNull(username, fromPlanId) : null;
 
         /*
           **상한은 PLANNED 만 센다.** 다녀온 계획이 쌓였다고 새 계획을 막으면, 오래 쓴
@@ -1502,7 +1665,12 @@ public class MemberService {
                 "select count(*) from member.estate_visit_plan"
                         + " where username = ? and apt_seq = ? and plan_date = cast(? as date)",
                 Integer.class, username, aptSeq, planDate) > 0;
-        if (!exists && planned != null && planned >= PLAN_MAX) {
+        /*
+          **날짜를 옮기는 것은 새 계획이 아니다.** 옛 행을 곧 지우므로 개수가 늘지 않는데,
+          상한에 닿은 사람이 날짜만 고치려 할 때 막히면 고칠 길이 없어진다.
+        */
+        boolean moving = from != null && aptSeq.equals(String.valueOf(from.get("apt_seq")));
+        if (!exists && !moving && planned != null && planned >= PLAN_MAX) {
             throw new EstateController.BadRequestException(
                     "PLAN_LIMIT", "갈 예정인 계획은 " + PLAN_MAX + "개까지 둘 수 있습니다.");
         }
@@ -1543,6 +1711,16 @@ public class MemberService {
                             + "   memo          = excluded.memo,"
                             + "   update_at     = now()",
                     username, aptSeq, propertyType, planDate, planTime, status, memo);
+        }
+        /*
+          **같은 단지일 때만 지운다.** 번호는 화면이 보내는 값이라 다른 단지의 계획을
+          가리킬 수 있는데, 그것까지 지우면 엉뚱한 계획이 사라진다. 날짜가 그대로면
+          위에서 이미 덮어썼으므로 지울 것이 없다.
+        */
+        if (moving && !planDate.equals(String.valueOf(from.get("plan_date")))) {
+            jdbc().update(
+                    "delete from member.estate_visit_plan where username = ? and plan_id = ?",
+                    username, fromPlanId);
         }
         boolean kept = ensureFavorite(username, propertyType, aptSeq);
         Map<String, Object> saved = new LinkedHashMap<>(getPlanRow(username, aptSeq, planDate));
@@ -1599,6 +1777,34 @@ public class MemberService {
                 "delete from member.estate_visit_plan where username = ? and plan_id = ?",
                 username, planId);
         return Map.of("plan_id", planId, "removed", removed > 0);
+    }
+
+    /**
+     * 고치려는 계획의 번호(`from_plan_id`). 화면이 안 보내면 0 이다 — 새 계획이라는 뜻이다.
+     *
+     * <p>숫자가 아니면 <b>막지 않고 0 으로 본다.</b> 이 값은 거들기만 하는 값이라, 이것
+     * 때문에 저장 자체가 실패하면 적어 둔 것을 잃는다.
+     */
+    private long fromPlanId(Map<String, Object> body) {
+        Object raw = body == null ? null : body.get("from_plan_id");
+        if (raw == null) {
+            return 0L;
+        }
+        try {
+            return Long.parseLong(String.valueOf(raw).trim());
+        } catch (NumberFormatException e) {
+            return 0L;
+        }
+    }
+
+    /** 그 계획이 있으면 돌려주고 없으면 null — 번호가 묵은 값일 수 있어 막지 않는다. */
+    private Map<String, Object> findPlanOrNull(String username, long planId) {
+        List<Map<String, Object>> rows = jdbc().queryForList(
+                "select plan_id, apt_seq,"
+                        + "       to_char(plan_date, 'YYYY-MM-DD') as plan_date"
+                        + "  from member.estate_visit_plan where username = ? and plan_id = ?",
+                username, planId);
+        return rows.isEmpty() ? null : rows.get(0);
     }
 
     private Map<String, Object> getPlanById(String username, long planId) {
