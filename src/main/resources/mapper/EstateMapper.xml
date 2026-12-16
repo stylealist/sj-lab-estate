@@ -979,6 +979,17 @@
       수십 KB 라, 화면에 보이는 단지 300개를 통째로 보내면 핀 응답이 수 MB 가 된다.
       좌표는 6자리로 줄인다(1m 안쪽, 화면에서 차이 없음).
     -->
+    <!-- 단지 좌표 — (sgg_cd, apt_seq) 로 한 행. 단지까지 길찾기의 도착점(2026-12-16) -->
+    <select id="selectComplexPoint" resultType="map">
+        select c.lon, c.lat
+          from estate.apt_complex c
+         where c.sgg_cd = #{sggCd}
+           and c.apt_seq = #{aptSeq}
+           and c.lon is not null
+           and c.lat is not null
+         limit 1
+    </select>
+
     <select id="selectComplexBoundary" resultType="map">
         select c.apt_seq,
                c.apt_nm,

@@ -79,4 +79,78 @@ class TmapParseTest {
         assertEquals(0, out.get(0)[0]);
         assertEquals(999, out.get(out.size() - 1)[0]);
     }
+
+    @Test
+    void placesPreferEntranceAndRoadAddress() {
+        Map<String, Object> station = new java.util.HashMap<>();
+        station.put("name", "강남역[수도권2호선]");
+        station.put("frontLon", "127.02796290");
+        station.put("frontLat", "37.49804637");
+        station.put("noorLon", "127.1");
+        station.put("noorLat", "37.6");
+        station.put("upperAddrName", "서울");
+        station.put("middleAddrName", "강남구");
+        station.put("lowerAddrName", "역삼동");
+        station.put("firstNo", "858");
+        station.put("secondNo", "0");
+        station.put("newAddressList", Map.of("newAddress", List.of(Map.of("fullAddressRoad", "서울 강남구 강남대로 지하 396"))));
+        Map<String, Object> lot = new java.util.HashMap<>();
+        lot.put("name", "서울 강남구 대치동 316");
+        lot.put("frontLon", "0");
+        lot.put("frontLat", "0");
+        lot.put("noorLon", "127.06526508");
+        lot.put("noorLat", "37.49738045");
+        lot.put("upperAddrName", "서울");
+        lot.put("middleAddrName", "강남구");
+        lot.put("lowerAddrName", "대치동");
+        lot.put("firstNo", "316");
+        lot.put("secondNo", "0");
+        Map<String, Object> noCoord = Map.of("name", "좌표 없음");
+        List<Map<String, Object>> out = TmapClient.parsePlaces(
+                Map.of("searchPoiInfo", Map.of("pois", Map.of("poi", List.of(station, lot, noCoord)))));
+        assertEquals(2, out.size());
+        assertEquals("서울 강남구 강남대로 지하 396", out.get(0).get("address"));
+        assertEquals(127.0279629, (Double) out.get(0).get("lon"), 1e-7);
+        assertEquals("서울 강남구 대치동 316", out.get(1).get("address"));
+        assertEquals(127.06526508, (Double) out.get(1).get("lon"), 1e-7);
+    }
+
+    @Test
+    void noPlacesIsEmpty() {
+        assertEquals(0, TmapClient.parsePlaces(null).size());
+        assertEquals(0, TmapClient.parsePlaces(Map.of("searchPoiInfo", Map.of())).size());
+    }
+
+    @Test
+    void addressUsesBuildingNameAndRoad() {
+        Map<String, Object> info = new java.util.HashMap<>();
+        info.put("city_do", "서울특별시");
+        info.put("gu_gun", "강남구");
+        info.put("eup_myun", "");
+        info.put("legalDong", "대치동");
+        info.put("ri", "");
+        info.put("bunji", "316");
+        info.put("roadName", "삼성로");
+        info.put("buildingIndex", "212");
+        info.put("buildingName", "은마아파트(29동)");
+        Map<String, Object> out = TmapClient.parseAddress(Map.of("addressInfo", info));
+        assertEquals("은마아파트(29동)", out.get("name"));
+        assertEquals("서울특별시 강남구 삼성로 212", out.get("address"));
+
+        info.put("buildingName", "");
+        info.put("roadName", "");
+        info.put("buildingIndex", "");
+        info.put("roadName", "역삼로70길");
+        info.put("buildingIndex", "22");
+        out = TmapClient.parseAddress(Map.of("addressInfo", info));
+        assertEquals("역삼로70길 22", out.get("name"));
+        assertEquals("서울특별시 강남구 대치동 316", out.get("address"));
+
+        info.put("roadName", "");
+        info.put("buildingIndex", "");
+        out = TmapClient.parseAddress(Map.of("addressInfo", info));
+        assertEquals("대치동 316", out.get("name"));
+        assertEquals("서울특별시 강남구", out.get("address"));
+        assertNull(TmapClient.parseAddress(Map.of()));
+    }
 }

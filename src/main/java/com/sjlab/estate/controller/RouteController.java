@@ -10,6 +10,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
@@ -36,6 +37,28 @@ public class RouteController {
     @GetMapping("/status")
     public Map<String, Object> status() {
         return routeService.status();
+    }
+
+    /**
+     * 출발지 찾기 — 역 · 주소 · 건물 이름. {@code lon}·{@code lat} 은 기준점(단지 좌표, 선택).
+     * 응답 {@code {"items": [{"name", "address", "lon", "lat"}]}}.
+     */
+    @GetMapping("/places")
+    public Map<String, Object> places(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String auth,
+            @RequestParam("q") String q,
+            @RequestParam(value = "lon", required = false) Double lon,
+            @RequestParam(value = "lat", required = false) Double lat) {
+        return routeService.searchPlaces(authClient.requireUsername(auth), q, lon, lat);
+    }
+
+    /** 지도에서 고른 점의 이름 · 주소 — 오른쪽 클릭 메뉴가 부른다. 응답 {@code {name, address, lon, lat}}. */
+    @GetMapping("/address")
+    public Map<String, Object> address(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String auth,
+            @RequestParam("lon") Double lon,
+            @RequestParam("lat") Double lat) {
+        return routeService.addressOf(authClient.requireUsername(auth), lon, lat);
     }
 
     /**

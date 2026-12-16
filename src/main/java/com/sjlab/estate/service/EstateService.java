@@ -1728,6 +1728,26 @@ public class EstateService {
         result.put("sgg_cd", sggCd);
         result.put("sgg_nm", sggNameOf(sggCd));
         result.put("trade_available", tradeAvailable);
+        /*
+          **단지 좌표를 함께 담는다**(2026-12-16, 단지까지 길찾기). 지도 핀이 아니라 목록 · 검색 ·
+          내 단지에서 연 상세는 좌표를 모른다. 좌표 표가 없거나 아직 못 받은 단지는 null 이고,
+          그때 화면은 길찾기 버튼을 그리지 않는다. 상세의 다른 값을 막지 않게 실패는 삼킨다.
+        */
+        Object lon = null;
+        Object lat = null;
+        if (complexTableReady()) {
+            try {
+                Map<String, Object> point = mapper.selectComplexPoint(sggCd, aptSeq);
+                if (point != null) {
+                    lon = point.get("lon");
+                    lat = point.get("lat");
+                }
+            } catch (RuntimeException e) {
+                log.warn("단지 좌표 조회 실패({}): {}", aptSeq, e.getClass().getSimpleName());
+            }
+        }
+        result.put("lon", lon);
+        result.put("lat", lat);
         result.put(
                 "areas",
                 tradeAvailable

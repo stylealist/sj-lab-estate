@@ -1,5 +1,7 @@
 package com.sjlab.estate.route;
 
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -18,6 +20,7 @@ import org.springframework.util.StringUtils;
 import org.springframework.web.client.HttpStatusCodeException;
 import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestTemplate;
+import org.springframework.web.util.UriUtils;
 
 /**
  * TMAP(SK open API) 길찾기를 부르는 유일한 곳 — <b>걷기 · 차</b> 두 가지다(2026-12-16).
@@ -45,12 +48,16 @@ public class TmapClient {
     private final String appKey;
     private final String walkUrl;
     private final String carUrl;
+    private final String poiUrl;
+    private final String reverseUrl;
 
     public TmapClient(
             RestTemplateBuilder builder,
             @Value("${estate.tmap.app-key:}") String appKey,
             @Value("${estate.tmap.walk-url}") String walkUrl,
-            @Value("${estate.tmap.car-url}") String carUrl) {
+            @Value("${estate.tmap.car-url}") String carUrl,
+            @Value("${estate.tmap.poi-url}") String poiUrl,
+            @Value("${estate.tmap.reverse-url}") String reverseUrl) {
         /*
           시간 제한을 따로 둔다. 로그인 확인용(읽기 3초)보다 길게 — 길찾기는 몇 곳을 차례로
           부르므로 한 번이 조금 느려도 기다리는 편이 낫다. 다만 무한정 기다리지는 않는다.
@@ -62,6 +69,65 @@ public class TmapClient {
         this.appKey = appKey == null ? "" : appKey.trim();
         this.walkUrl = walkUrl;
         this.carUrl = carUrl;
+        this.poiUrl = poiUrl;
+        this.reverseUrl = reverseUrl;
+    }
+
+    /**
+     * 좌표 → 이름 · 주소(2026-12-16, 지도에서 오른쪽 클릭으로 출발 · 도착 정하기).
+     *
+     * <p>TMAP 리버스 지오코딩이다. 건물 이름이 있으면 그것이 이름이 되고(은마아파트(29동) ·
+     * 강남역), 없으면 도로명 주소, 그것도 없으면 법정동 번지다. 못 찾으면 null.
+     */
+    public Map<String, Object> reverseGeocode(double lon, double lat) {
+        String url = reverseUrl + (reverseUrl.contains("?") ? "&" : "?")
+                + "coordType=WGS84GEO&addressType=A10&lon=" + lon + "&lat=" + lat;
+        HttpHeaders headers = new HttpHeaders();
+        headers.setAccept(List.of(MediaType.APPLICATION_JSON));
+        headers.set("appKey", appKey);
+        Map<?, ?> response;
+        try {
+            response = restTemplate
+                    .exchange(URI.create(url), HttpMethod.GET, new HttpEntity<>(headers), Map.class)
+                    .getBody();
+        } catch (HttpStatusCodeException e) {
+            int status = e.getStatusCode().value();
+            log.warn("TMAP 주소 변환 실패: HTTP {}", status);
+            if (status == 429) throw new TmapException("QUOTA_EXCEEDED", "오늘 주소 확인 한도를 다 썼습니다.");
+            if (status == 401 || status == 403) throw new TmapException("KEY_REJECTED", "길찾기 키가 거절되었습니다.");
+            // 바다 · 산처럼 주소가 없는 곳은 400 으로 온다 — 오류가 아니라 "이름 없음" 이다
+            if (status == 400 || status == 404) return null;
+            throw new TmapException("UPSTREAM_ERROR", "주소 확인 서비스가 응답하지 않습니다.");
+        } catch (RestClientException e) {
+            log.warn("TMAP 주소 변환 실패: {}", e.getClass().getSimpleName());
+            throw new TmapException("UPSTREAM_ERROR", "주소 확인 서비스에 닿지 못했습니다.");
+        }
+        return parseAddress(response);
+    }
+
+    /** 리버스 지오코딩 응답({@code addressInfo})을 {@code {name, address}} 로 줄인다. 없으면 null. */
+    static Map<String, Object> parseAddress(Map<?, ?> response) {
+        if (response == null || !(response.get("addressInfo") instanceof Map<?, ?> info)) return null;
+        String building = text(info.get("buildingName"));
+        String road = joinWords(info.get("roadName"), info.get("buildingIndex"));
+        // roadName 에 건물번호까지 붙어 오는 응답이 있다(삼성로 212) — 같은 숫자를 두 번 적지 않는다
+        String roadName = text(info.get("roadName"));
+        String index = text(info.get("buildingIndex"));
+        if (!index.isEmpty() && roadName.endsWith(" " + index)) road = roadName;
+        String legal = joinWords(info.get("legalDong"), info.get("ri"), info.get("bunji"));
+        // legalDong 에 번지가 붙어 오기도 한다(대치동 316)
+        String legalDong = text(info.get("legalDong"));
+        String bunji = text(info.get("bunji"));
+        if (!bunji.isEmpty() && legalDong.endsWith(" " + bunji)) legal = joinWords(legalDong, info.get("ri"));
+        String area = joinWords(info.get("city_do"), info.get("gu_gun"), info.get("eup_myun"));
+        String place = !road.isEmpty() ? road : legal;
+        if (building.isEmpty() && place.isEmpty()) return null;
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("name", !building.isEmpty() ? building : place);
+        // 이름이 이미 도로명이면 주소 줄에는 지번을 적어 같은 글이 두 번 보이지 않게 한다
+        out.put("address", !building.isEmpty() ? joinWords(area, place)
+                : !road.isEmpty() && !legal.isEmpty() ? joinWords(area, legal) : area);
+        return out;
     }
 
     public boolean isConfigured() {
@@ -140,6 +206,107 @@ public class TmapClient {
             throw new TmapException("UPSTREAM_ERROR", "길찾기 서비스에 닿지 못했습니다.");
         }
         return parse(response);
+    }
+
+    /**
+     * 출발지 찾기 — 역 · 주소 · 건물 이름으로 장소를 찾는다(2026-12-16, 단지까지 길찾기).
+     *
+     * <p>TMAP 장소 통합검색이다. 무료 요금제로 쓸 수 있는 것을 실제 키로 확인했다. 결과가
+     * 없으면 <b>204 + 빈 본문</b> 으로 답하므로 빈 목록으로 돌린다(오류가 아니다).
+     *
+     * @param centerLon 이 근처를 먼저 보여 달라는 기준점(단지 좌표). 없으면 null
+     */
+    public List<Map<String, Object>> searchPlaces(String query, Double centerLon, Double centerLat, int count) {
+        StringBuilder url = new StringBuilder(poiUrl)
+                .append(poiUrl.contains("?") ? "&" : "?")
+                .append("count=").append(count)
+                .append("&reqCoordType=WGS84GEO&resCoordType=WGS84GEO")
+                .append("&searchKeyword=").append(UriUtils.encodeQueryParam(query, StandardCharsets.UTF_8));
+        if (centerLon != null && centerLat != null) {
+            url.append("&centerLon=").append(centerLon).append("&centerLat=").append(centerLat);
+        }
+        HttpHeaders headers = new HttpHeaders();
+        headers.setAccept(List.of(MediaType.APPLICATION_JSON));
+        headers.set("appKey", appKey);
+        Map<?, ?> response;
+        try {
+            response = restTemplate
+                    .exchange(URI.create(url.toString()), HttpMethod.GET, new HttpEntity<>(headers), Map.class)
+                    .getBody();
+        } catch (HttpStatusCodeException e) {
+            int status = e.getStatusCode().value();
+            log.warn("TMAP 장소 검색 실패: HTTP {}", status);
+            if (status == 429) throw new TmapException("QUOTA_EXCEEDED", "오늘 장소 검색 한도를 다 썼습니다.");
+            if (status == 401 || status == 403) throw new TmapException("KEY_REJECTED", "길찾기 키가 거절되었습니다.");
+            throw new TmapException("UPSTREAM_ERROR", "장소 검색 서비스가 응답하지 않습니다.");
+        } catch (RestClientException e) {
+            log.warn("TMAP 장소 검색 실패: {}", e.getClass().getSimpleName());
+            throw new TmapException("UPSTREAM_ERROR", "장소 검색 서비스에 닿지 못했습니다.");
+        }
+        return parsePlaces(response);
+    }
+
+    /**
+     * 장소 검색 응답({@code searchPoiInfo.pois.poi[]})을 화면이 쓰는 꼴로 줄인다.
+     *
+     * <p>좌표는 <b>입구 좌표(front)</b> 를 먼저 쓴다 — 건물 가운데(noor)로 길을 찾으면 담장 안쪽
+     * 한가운데로 안내된다. 주소는 도로명이 있으면 도로명, 없으면 지번이다.
+     */
+    static List<Map<String, Object>> parsePlaces(Map<?, ?> response) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        if (response == null || !(response.get("searchPoiInfo") instanceof Map<?, ?> info)) return out;
+        if (!(info.get("pois") instanceof Map<?, ?> pois) || !(pois.get("poi") instanceof List<?> list)) return out;
+        for (Object item : list) {
+            if (!(item instanceof Map<?, ?> poi)) continue;
+            Double lon = number(poi.get("frontLon"));
+            Double lat = number(poi.get("frontLat"));
+            if (lon == null || lat == null || lon == 0 || lat == 0) {
+                lon = number(poi.get("noorLon"));
+                lat = number(poi.get("noorLat"));
+            }
+            if (lon == null || lat == null || lon == 0 || lat == 0) continue;
+            String road = null;
+            if (poi.get("newAddressList") instanceof Map<?, ?> nal
+                    && nal.get("newAddress") instanceof List<?> addrs
+                    && !addrs.isEmpty()
+                    && addrs.get(0) instanceof Map<?, ?> first
+                    && first.get("fullAddressRoad") instanceof String full
+                    && StringUtils.hasText(full)) {
+                road = full.trim();
+            }
+            String jibun = joinWords(poi.get("upperAddrName"), poi.get("middleAddrName"), poi.get("lowerAddrName"),
+                    poi.get("detailAddrName"), lotNumber(poi.get("firstNo"), poi.get("secondNo")));
+            Map<String, Object> place = new LinkedHashMap<>();
+            place.put("name", text(poi.get("name")));
+            place.put("address", road != null ? road : jibun);
+            place.put("lon", lon);
+            place.put("lat", lat);
+            out.add(place);
+        }
+        return out;
+    }
+
+    private static String text(Object value) {
+        return value == null ? "" : String.valueOf(value).trim();
+    }
+
+    private static String joinWords(Object... parts) {
+        StringBuilder sb = new StringBuilder();
+        for (Object part : parts) {
+            String t = text(part);
+            if (t.isEmpty()) continue;
+            if (sb.length() > 0) sb.append(' ');
+            sb.append(t);
+        }
+        return sb.toString();
+    }
+
+    /** 번지 — "316-0" 처럼 오는 부번 0 은 떼고 적는다. */
+    private static String lotNumber(Object first, Object second) {
+        String a = text(first);
+        String b = text(second);
+        if (a.isEmpty() || "0".equals(a)) return "";
+        return b.isEmpty() || "0".equals(b) ? a : a + "-" + b;
     }
 
     /** GeoJSON 응답에서 합계와 길 좌표를 꺼낸다. 패키지 밖 시험에서도 쓰므로 정적으로 둔다. */

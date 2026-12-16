@@ -36,6 +36,9 @@ public class RouteService {
 
     static final int MAX_STOPS = 10;
     static final int USER_DAILY_LEGS = 200;
+    /** 출발지 찾기는 글자를 칠 때마다가 아니라 "찾기" 를 누를 때만 부른다. 한 사람 하루 상한. */
+    static final int USER_DAILY_SEARCHES = 300;
+    private static final int PLACE_COUNT = 8;
     private static final long CACHE_TTL_MS = 10 * 60 * 1000L;
     private static final int CACHE_MAX = 2000;
     /** 한 구간의 길 좌표 상한 — 화면이 선을 그리는 데는 이것으로 충분하다(응답 크기를 줄인다). */
@@ -45,6 +48,8 @@ public class RouteService {
     private final TmapClient tmap;
     private final Map<String, Cached> cache = new ConcurrentHashMap<>();
     private final Map<String, AtomicInteger> usage = new ConcurrentHashMap<>();
+    private final Map<String, AtomicInteger> searchUsage = new ConcurrentHashMap<>();
+    private final Map<String, CachedPlaces> placeCache = new ConcurrentHashMap<>();
     private volatile LocalDate usageDay = LocalDate.now(SEOUL);
 
     public RouteService(TmapClient tmap) {
@@ -52,6 +57,106 @@ public class RouteService {
     }
 
     private record Cached(long at, TmapClient.Leg leg) {}
+
+    private record CachedPlaces(long at, List<Map<String, Object>> items) {}
+
+    private final Map<String, CachedPlaces> addressCache = new ConcurrentHashMap<>();
+
+    /**
+     * 지도에서 고른 점의 이름 · 주소(2026-12-16, 오른쪽 클릭으로 출발 · 도착 정하기).
+     * 이름을 못 찾아도 오류가 아니다 — {@code name} 이 null 이고 화면은 "지도에서 고른 곳" 으로 적는다.
+     * 같은 자리(소수 넷째 자리, 약 10m)는 10분 다시 묻지 않고, 장소 찾기와 같은 하루 상한을 함께 쓴다.
+     */
+    public Map<String, Object> addressOf(String username, Double lon, Double lat) {
+        if (!tmap.isConfigured()) {
+            throw new EstateController.NotReadyException("NOT_CONFIGURED", "길찾기 키가 없어 주소를 확인할 수 없습니다.");
+        }
+        if (lon == null || lat == null || lon < 124 || lon > 132 || lat < 33 || lat > 39) {
+            throw new EstateController.BadRequestException("OUT_OF_RANGE", "국내 좌표만 확인할 수 있습니다.");
+        }
+        String key = String.format(java.util.Locale.ROOT, "%.4f,%.4f", lon, lat);
+        long now = System.currentTimeMillis();
+        CachedPlaces hit = addressCache.get(key);
+        Map<String, Object> found;
+        if (hit != null && now - hit.at() < CACHE_TTL_MS) {
+            found = hit.items().isEmpty() ? null : hit.items().get(0);
+        } else {
+            rollDay();
+            int used = searchUsage.computeIfAbsent(username, k -> new AtomicInteger()).incrementAndGet();
+            if (used > USER_DAILY_SEARCHES) {
+                throw new EstateController.BadRequestException(
+                        "USER_LIMIT", "오늘 장소 검색을 많이 쓰셨습니다. 내일 다시 찾을 수 있습니다.");
+            }
+            try {
+                found = tmap.reverseGeocode(lon, lat);
+            } catch (TmapClient.TmapException e) {
+                throw new EstateController.NotReadyException(e.code(), e.getMessage());
+            }
+            if (addressCache.size() >= CACHE_MAX) addressCache.clear();
+            addressCache.put(key, new CachedPlaces(now, found == null ? List.of() : List.of(found)));
+        }
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("name", found == null ? null : found.get("name"));
+        result.put("address", found == null ? null : found.get("address"));
+        result.put("lon", lon);
+        result.put("lat", lat);
+        return result;
+    }
+
+    /**
+     * 출발지 찾기(2026-12-16, 단지까지 길찾기). 역 · 주소 · 건물 이름을 받아 좌표가 있는 장소를
+     * 돌려준다. 단지 좌표를 기준점으로 주면 그 근처를 먼저 보여 준다(같은 이름의 역이 여럿이다).
+     *
+     * <p>같은 글자 · 같은 동네(소수 둘째 자리, 약 1km)는 10분 동안 다시 묻지 않는다.
+     */
+    public Map<String, Object> searchPlaces(String username, String query, Double lon, Double lat) {
+        if (!tmap.isConfigured()) {
+            throw new EstateController.NotReadyException(
+                    "NOT_CONFIGURED", "길찾기 키가 없어 장소를 찾을 수 없습니다.");
+        }
+        String q = query == null ? "" : query.trim().replaceAll("\\s+", " ");
+        if (q.length() < 2) {
+            throw new EstateController.BadRequestException("TOO_SHORT", "두 글자 이상 입력해 주세요.");
+        }
+        if (q.length() > 50) {
+            throw new EstateController.BadRequestException("TOO_LONG", "50자 안으로 입력해 주세요.");
+        }
+        boolean near = lon != null && lat != null && lon >= 124 && lon <= 132 && lat >= 33 && lat <= 39;
+        String key = q + "@" + (near ? String.format(java.util.Locale.ROOT, "%.2f,%.2f", lon, lat) : "-");
+        long now = System.currentTimeMillis();
+        CachedPlaces hit = placeCache.get(key);
+        List<Map<String, Object>> items;
+        if (hit != null && now - hit.at() < CACHE_TTL_MS) {
+            items = hit.items();
+        } else {
+            rollDay();
+            int used = searchUsage.computeIfAbsent(username, k -> new AtomicInteger()).incrementAndGet();
+            if (used > USER_DAILY_SEARCHES) {
+                throw new EstateController.BadRequestException(
+                        "USER_LIMIT", "오늘 장소 검색을 많이 쓰셨습니다. 내일 다시 찾을 수 있습니다.");
+            }
+            try {
+                items = tmap.searchPlaces(q, near ? lon : null, near ? lat : null, PLACE_COUNT);
+            } catch (TmapClient.TmapException e) {
+                throw new EstateController.NotReadyException(e.code(), e.getMessage());
+            }
+            if (placeCache.size() >= CACHE_MAX) {
+                placeCache.entrySet().removeIf(e -> now - e.getValue().at() >= CACHE_TTL_MS);
+                if (placeCache.size() >= CACHE_MAX) placeCache.clear();
+            }
+            placeCache.put(key, new CachedPlaces(now, items));
+        }
+        // 국내 좌표만 — 길찾기가 받지 않는 점은 고를 수 없게 미리 뺀다
+        List<Map<String, Object>> inside = new ArrayList<>();
+        for (Map<String, Object> item : items) {
+            Double x = number(item.get("lon"));
+            Double y = number(item.get("lat"));
+            if (x != null && y != null && x >= 124 && x <= 132 && y >= 33 && y <= 39) inside.add(item);
+        }
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("items", inside);
+        return result;
+    }
 
     /** 화면이 "실제 길" 버튼을 그릴지. 로그인 없이 부른다. */
     public Map<String, Object> status() {
@@ -150,12 +255,18 @@ public class RouteService {
         return found;
     }
 
-    private void countUsage(String username) {
+    /** 날이 바뀌면 사람별 사용량을 비운다. */
+    private void rollDay() {
         LocalDate today = LocalDate.now(SEOUL);
         if (!today.equals(usageDay)) {
             usage.clear();
+            searchUsage.clear();
             usageDay = today;
         }
+    }
+
+    private void countUsage(String username) {
+        rollDay();
         int used = usage.computeIfAbsent(username, k -> new AtomicInteger()).incrementAndGet();
         if (used > USER_DAILY_LEGS) {
             throw new TmapClient.TmapException(

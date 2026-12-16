@@ -473,7 +473,7 @@ name, info, lon, lat}]}`.
 | `GET /member/plans?status=&from=` · `POST /member/plans/{aptSeq}` | 임장 계획 목록 · 쓰기(같은 날이면 덮어씀). 본문 `notify_kakao` 는 임장 날 알림 |
 | `PUT /member/plans/{planId}/status` · `DELETE /member/plans/{planId}` | 다녀옴·취소·되돌림 · 지우기 |
 | `PUT /member/plans/{planId}/notify` | 임장 날 카카오톡 알림만 켜기·끄기(갈 예정만, 다시 켜면 보낸 기록을 비움) |
-| `GET /member/route/status` · `POST /member/route` | 임장 동선의 실제 길(걷기 · 차, TMAP 중계). 아래 "임장 동선 길찾기" |
+| `GET /member/route/status` · `POST /member/route` · `GET /member/route/places` · `GET /member/route/address` | 임장 동선 · 길찾기의 실제 길(걷기 · 차), 장소 찾기, 지도에서 고른 점의 이름(TMAP 중계). 아래 "임장 동선 길찾기" |
 
 - **임장 체크리스트는 "비교" 를 위해 있습니다**(2026-12-01, `member.estate_review`). 메모는 자유
   글이라 단지끼리 견줄 수 없어, 교통·학군·소음·관리를 1~5 로 매깁니다.
@@ -787,6 +787,8 @@ POST https://kauth.kakao.com/oauth/token
 |---|---|
 | `GET /member/route/status` | 키가 있는지(`ready`) · 방법(`walk`·`car`) · 한 번에 받는 곳 수. **로그인 불필요** |
 | `POST /member/route` | 본문 `{"mode": "walk"\|"car", "stops": [{"lon", "lat"}, ...]}`(돌 순서대로). 구간별 `ok` · `distance_m` · `time_s` · `path`([경도, 위도] 목록), 차는 `taxi_fare`. 합계 `total_distance_m` · `total_time_s`, 모든 구간이 됐는지 `complete` |
+| `GET /member/route/places?q=&lon=&lat=` | **출발지 찾기**(2026-12-16, 단지까지 길찾기). 역 · 주소 · 건물 이름 → `{"items": [{"name", "address", "lon", "lat"}]}`(최대 8곳). `lon`·`lat` 은 그 근처를 먼저 보여 줄 기준점(단지 좌표, 선택). **로그인 필요** |
+| `GET /member/route/address?lon=&lat=` | **지도에서 고른 점의 이름 · 주소**(2026-12-16, 오른쪽 클릭 · 길게 누르기). `{"name", "address", "lon", "lat"}` — 못 찾으면(바다 등) `name`·`address` 가 null. **로그인 필요** |
 
 - **키는 환경변수로만 받습니다**(`TMAP_APP_KEY`). 이 저장소는 public 입니다. 없으면
   `/status` 가 `ready:false` 이고 `POST` 는 503(`NOT_CONFIGURED`), 화면은 직선거리로 보여 줍니다.
@@ -813,7 +815,30 @@ POST https://kauth.kakao.com/oauth/token
   시험은 `TmapParseTest`(키 없이 돕니다).
 - **키를 로그에 찍지 마세요.** 실패는 HTTP 상태까지만 남깁니다. 시간 제한은 연결 3초 ·
   읽기 8초입니다(로그인 확인용 `RestTemplate` 과 따로 둡니다).
-- 주소는 설정으로 바꿀 수 있습니다(`TMAP_WALK_URL` · `TMAP_CAR_URL`). 기본은
+- **출발지 찾기(`/places`)**(2026-12-16, 단지 상세의 🧭 "여기까지 길찾기")
+  - TMAP **장소 통합검색**(`/tmap/pois`)입니다. 무료 요금제 키로 200 이 오는 것을 실제로
+    확인했습니다. **찾은 곳이 없으면 204 + 빈 본문**으로 답하므로 빈 목록으로 돌립니다.
+  - 좌표는 **입구 좌표(`frontLon`·`frontLat`)를 먼저** 씁니다. 건물 가운데(`noor*`)로 길을 찾으면
+    담장 안쪽 한가운데로 안내됩니다. 입구가 0 이면 가운데를 씁니다. 주소는 도로명이 있으면
+    도로명(`newAddressList.newAddress[0].fullAddressRoad`), 없으면 지번(부번 0 은 뗍니다).
+  - 2~50자. 같은 글자 · 같은 동네(기준점 소수 둘째 자리)는 10분 다시 묻지 않고, 한 사람
+    **하루 300번**까지입니다(화면은 글자를 칠 때마다가 아니라 **찾기를 누를 때만** 부릅니다).
+  - 시험은 `TmapParseTest.placesPreferEntranceAndRoadAddress` · `noPlacesIsEmpty`.
+- **지도에서 고른 점의 이름(`/address`)**(2026-12-16 사용자 요청: "지도에서 마우스 우클릭으로
+  출발 도착을 정할 수 있는 기능")
+  - TMAP **리버스 지오코딩**(`/tmap/geo/reversegeocoding`, `addressType=A10`)입니다. 실제 키로
+    200 을 확인했습니다. 주소가 없는 곳(바다 등)은 **400** 으로 오므로 오류가 아니라 이름 없음
+    (`null`)으로 돌립니다. 화면은 그때 "지도에서 고른 곳" 으로 적습니다.
+  - 이름은 **건물 이름 → 도로명 주소 → 법정동 번지** 순서입니다(은마아파트(29동) · 강남역).
+    이름이 도로명이면 주소 줄에는 **지번**을 적어 같은 글이 두 번 보이지 않게 합니다.
+    도로명 · 법정동에 번호가 붙어 오는 응답도 있어 같은 숫자를 두 번 붙이지 않습니다.
+  - 같은 자리(소수 넷째 자리, 약 10m)는 10분 다시 묻지 않고, **장소 찾기와 같은 하루 300번**을
+    함께 씁니다. 시험은 `TmapParseTest.addressUsesBuildingNameAndRoad`.
+- **단지 상세에 단지 좌표(`lon`·`lat`)가 담깁니다**(2026-12-16). 길찾기의 도착점입니다.
+  지도 핀이 아니라 목록 · 검색 · 내 단지에서 연 상세는 좌표를 몰랐습니다. `estate.apt_complex`
+  에서 `(sgg_cd, apt_seq)` 로 한 행만 읽고(`selectComplexPoint`), 표가 없거나 아직 좌표를 못
+  받은 단지는 `null` 입니다. 실패해도 상세의 다른 값은 그대로 나갑니다.
+- 주소는 설정으로 바꿀 수 있습니다(`TMAP_WALK_URL` · `TMAP_CAR_URL` · `TMAP_POI_URL` · `TMAP_REVERSE_URL`). 기본은
   `https://apis.openapi.sk.com/tmap/routes/pedestrian?version=1&format=json` ·
   `https://apis.openapi.sk.com/tmap/routes?version=1&format=json`.
 - **실제 키로 확인했습니다**(2026-12-16 로컬). 위 두 주소 · 요청 본문 그대로 걷기 · 차 모두

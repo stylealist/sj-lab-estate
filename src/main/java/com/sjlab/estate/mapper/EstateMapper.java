@@ -191,6 +191,10 @@ public interface EstateMapper {
             @Param("kinds") List<String> kinds,
             @Param("perKind") int perKind);
 
+    /** 단지 한 곳의 좌표(WGS84). 지오코딩 전이면 null. 단지까지 길찾기의 도착점이다. */
+    Map<String, Object> selectComplexPoint(
+            @Param("sggCd") String sggCd, @Param("aptSeq") String aptSeq);
+
     /** 고른 단지 하나의 테두리(연속지적도 필지, EPSG:4326 GeoJSON). */
     Map<String, Object> selectComplexBoundary(
             @Param("sggCd") String sggCd, @Param("aptSeq") String aptSeq);
