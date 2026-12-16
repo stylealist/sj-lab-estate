@@ -1356,7 +1356,8 @@ public class MemberService {
         requireReview();
         List<Map<String, Object>> rows = jdbc().queryForList(
                 // 별칭 `v` 를 빼지 말 것 — `reviewColumns()` 가 `v.` 로 칸을 적는다
-                "select " + reviewColumns() + " from member.estate_review v"
+                "select " + reviewColumns() + askingRefSelect() + " from member.estate_review v"
+                        + askingRefJoin()
                         + " where v.username = ? and v.apt_seq = ?",
                 username, aptSeq);
         Map<String, Object> result = new LinkedHashMap<>();
@@ -1412,7 +1413,9 @@ public class MemberService {
                         + "       coalesce(f.sgg_cd, r.sgg_cd, c.sgg_cd) as sgg_cd,"
                         + "       (f.apt_seq is not null) as favorite,"
                         + "       c.lon, c.lat"
+                        + askingRefSelect()
                         + "  from member.estate_review v"
+                        + askingRefJoin()
                         + "  left join member.estate_favorite f"
                         + "    on f.username = v.username and f.apt_seq = v.apt_seq"
                         + "  left join member.estate_recent r"
@@ -1455,6 +1458,68 @@ public class MemberService {
                 + " round(((0" + sum + ")::numeric) / nullif(0" + cnt + ", 0), 1) as score_avg,"
                 + " to_char(v.update_at, 'YYYY-MM-DD HH24:MI:SS') as update_at,"
                 + " true as saved";
+    }
+
+    /** 호가와 견줄 실거래를 몇 달 안에서 고르는가. 이보다 오래된 거래는 지금 값과 견주기 어렵다. */
+    private static final int ASKING_REF_MONTHS = 12;
+
+    /** 호가와 견줄 실거래 건수. 한 건만 보면 그 거래 하나(저층·급매)에 휘둘린다. */
+    private static final int ASKING_REF_DEALS = 3;
+
+    /**
+     * <b>호가를 같은 평형의 최근 실거래와 견준다</b>(2026-12-16).
+     *
+     * <p>호가 칸을 만들었는데 숫자만 적혀 있어 <b>비싼지 싼지 판단할 수 없었다.</b>
+     * 같은 단지 · 같은 분양 평형 · 최근 {@value #ASKING_REF_MONTHS}개월의 거래 중
+     * <b>가장 최근 {@value #ASKING_REF_DEALS}건</b>의 평균과 견준다.
+     *
+     * <ul>
+     *   <li><b>해제된 거래(`cdeal_type = 'O'`)는 뺀다.</b> 계약이 깨진 값이라 시세가 아니다
+     *       (강남구 2025년 이후 6.6%).</li>
+     *   <li><b>평형을 안 적은 호가는 견주지 않는다.</b> 24평과 34평을 섞으면 틀린 숫자가 된다
+     *       (목표가와 같은 까닭). 화면이 "평형을 적으면 견줍니다" 를 알린다.</li>
+     *   <li><b>차이(%)도 DB 가 낸다.</b> 화면 세 곳(카드 · 비교 창 · 보고서)이 같은 식을 따로
+     *       쓰면 언젠가 어긋난다 — 점수 평균과 같은 규칙이다.</li>
+     *   <li>단지 키에 인덱스(`sgg_cd, apt_seq`)가 있어 한 기록에 한 번 훑는다. 호가가 없는
+     *       기록은 조건이 처음부터 거짓이라 표를 읽지 않는다.</li>
+     * </ul>
+     *
+     * <p>호가 칸이 없는 DB 에서는 빈 문자열이다(칸을 적으면 질의 전체가 오류다).
+     */
+    private String askingRefJoin() {
+        if (!reviewAskingColumnsReady()) return "";
+        String ymd = "(x.deal_year * 10000 + x.deal_month * 100 + x.deal_day)";
+        return "  left join lateral ("
+                + "       select count(*) as ref_count,"
+                + "              round(avg(z.deal_amount)) as ref_avg,"
+                + "              min(z.ymd) as ref_from, max(z.ymd) as ref_to"
+                + "         from (select x.deal_amount, " + ymd + " as ymd"
+                + "                 from estate.apt_trade x"
+                + "                where v.asking_price is not null"
+                + "                  and v.asking_pyeong is not null"
+                + "                  and v.property_type = 'apt'"
+                + "                  and x.sgg_cd = left(v.apt_seq, 5)"
+                + "                  and x.apt_seq = v.apt_seq"
+                + "                  and x.cdeal_type is distinct from 'O'"
+                + "                  and round(x.exclu_use_ar / 3.3058 / 0.75) = v.asking_pyeong"
+                + "                  and " + ymd + " >= to_char(current_date - interval '"
+                + ASKING_REF_MONTHS + " months', 'YYYYMMDD')::int"
+                + "                order by " + ymd + " desc"
+                + "                limit " + ASKING_REF_DEALS + ") z"
+                + "  ) ar on true";
+    }
+
+    /** {@link #askingRefJoin()} 이 붙었을 때 함께 읽는 칸. 날짜는 화면이 바로 쓰는 꼴로 낸다. */
+    private String askingRefSelect() {
+        if (!reviewAskingColumnsReady()) return "";
+        return ", ar.ref_count as asking_ref_count,"
+                + " ar.ref_avg as asking_ref_avg,"
+                + " to_char(to_date(ar.ref_from::text, 'YYYYMMDD'), 'YYYY-MM-DD') as asking_ref_from,"
+                + " to_char(to_date(ar.ref_to::text, 'YYYYMMDD'), 'YYYY-MM-DD') as asking_ref_to,"
+                + " " + ASKING_REF_MONTHS + " as asking_ref_months,"
+                + " case when ar.ref_avg > 0"
+                + "      then round(((v.asking_price - ar.ref_avg) * 100.0 / ar.ref_avg)::numeric, 1)"
+                + " end as asking_gap_pct";
     }
 
     /** 호가 상한. 1조(만원 단위로 1억)다 — 자릿수를 잘못 넣은 값을 걸러 낸다. */
