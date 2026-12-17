@@ -166,8 +166,15 @@ public class RouteService {
         String provider = null;
         List<Map<String, Object>> paths = null;
         SeoulTransitClient.TransitException kakaoFailed = null;
+        // 카카오를 묻지 않고 건너뛴 까닭 — 서울시로도 못 넘어갈 때 그 까닭대로 알린다. 종전에는 키가 막혀
+        // 쉬는 동안에도 "한도를 다 썼습니다" 로 답했다(2026-12-17 운영에서 발견).
+        String kakaoSkipped = null;
         // ① 카카오(전국) — 막혀 있지 않고 오늘 한도가 남았을 때
-        if (kakaoOn && now >= kakaoBlockedUntil && kakaoTotal.incrementAndGet() <= KAKAO_TRANSIT_DAILY) {
+        if (kakaoOn && now < kakaoBlockedUntil) {
+            kakaoSkipped = "KEY_REJECTED";
+        } else if (kakaoOn && kakaoTotal.incrementAndGet() > KAKAO_TRANSIT_DAILY) {
+            kakaoSkipped = "DAILY_LIMIT";
+        } else if (kakaoOn) {
             try {
                 paths = kakao.route(a[0], a[1], b[0], b[1], TRANSIT_PATHS);
                 provider = "KAKAO";
@@ -184,10 +191,11 @@ public class RouteService {
         // ② 서울시(수도권) — 카카오를 쓸 수 없을 때만
         if (paths == null) {
             if (!seoulOn || !inArea) {
-                if (kakaoFailed != null) {
-                    return fail(result, kakaoFailed.code(), "지금은 대중교통 길을 그리지 못합니다. 카카오맵 · 네이버지도에서 확인해 주세요.");
+                String code = kakaoFailed != null ? kakaoFailed.code() : kakaoSkipped != null ? kakaoSkipped : "OUT_OF_AREA";
+                if ("DAILY_LIMIT".equals(code) || "QUOTA_EXCEEDED".equals(code)) {
+                    return fail(result, code, "오늘 대중교통 길찾기 한도를 다 썼습니다. 카카오맵 · 네이버지도에서 확인해 주세요.");
                 }
-                return fail(result, "DAILY_LIMIT", "오늘 대중교통 길찾기 한도를 다 썼습니다. 카카오맵 · 네이버지도에서 확인해 주세요.");
+                return fail(result, code, "지금은 대중교통 길을 그리지 못합니다. 카카오맵 · 네이버지도에서 확인해 주세요.");
             }
             if (transitTotal.incrementAndGet() > TRANSIT_DAILY_TOTAL) {
                 return fail(result, "DAILY_LIMIT", "오늘 대중교통 길찾기 한도를 다 썼습니다.");
