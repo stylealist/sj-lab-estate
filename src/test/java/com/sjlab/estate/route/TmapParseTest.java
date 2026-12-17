@@ -153,4 +153,17 @@ class TmapParseTest {
         assertEquals("서울특별시 강남구", out.get("address"));
         assertNull(TmapClient.parseAddress(Map.of()));
     }
+    @Test
+    void guideComesFromPointDescriptions() {
+        Map<String, Object> response = Map.of("features", List.of(
+                point("SP", Map.of("totalDistance", 900, "totalTime", 600, "description", "강남역 출발"), 127.0, 37.5),
+                line(new double[] {127.0, 37.5}, new double[] {127.01, 37.5}),
+                point("GP", Map.of("description", "역삼역사거리에서  우회전 후 테헤란로를 따라 500m 이동"), 127.01, 37.5),
+                point("GP", Map.of("description", "역삼역사거리에서  우회전 후 테헤란로를 따라 500m 이동"), 127.01, 37.5),
+                line(new double[] {127.01, 37.5}, new double[] {127.02, 37.5}),
+                point("EP", Map.of("description", "도착"), 127.02, 37.5)));
+        TmapClient.Leg leg = TmapClient.parse(response);
+        // 빈칸을 하나로 줄이고, 바로 앞과 같은 줄은 한 번만 남긴다
+        assertEquals(List.of("강남역 출발", "역삼역사거리에서 우회전 후 테헤란로를 따라 500m 이동", "도착"), leg.guide());
+    }
 }

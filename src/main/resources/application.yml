@@ -52,6 +52,10 @@ estate:
     watch-interval-ms: ${KAKAO_WATCH_INTERVAL_MS:1800000}
     watch-initial-delay-ms: ${KAKAO_WATCH_INITIAL_DELAY_MS:60000}
 
+  bike:
+    # 자전거 길(2026-12-17) — OpenStreetMap 독일 지부(FOSSGIS)의 무료 OSRM 자전거 경로. 키가 없다.
+    # 공정 사용 규칙이 있어 서버 전체 하루 2,000구간에서 멈춘다. 비우면 자전거 버튼이 사라진다.
+    url: ${BIKE_ROUTE_URL:https://routing.openstreetmap.de/routed-bike/route/v1/driving}
   tmap:
     # 임장 동선의 실제 길(걷기 · 차, 2026-12-16). SK open API 에서 받은 앱 키.
     # **저장소가 public 이라 키는 환경변수로만 받는다.** 값이 없으면 화면이 직선거리로 보여 준다.
@@ -68,6 +72,9 @@ estate:
     # **저장소가 public 이라 키는 환경변수로만 받는다.** 없으면 화면이 카카오맵 · 네이버지도로 넘긴다.
     service-key: ${SEOUL_TRANSIT_SERVICE_KEY:}
     url: ${SEOUL_TRANSIT_URL:http://ws.bus.go.kr/api/rest/pathinfo/getPathInfoByBusNSub}
+    # 먼 거리 기차 · 고속버스 시각표(2026-12-17) — 국토교통부 TAGO 열차정보 · 고속버스정보.
+    # 위 service-key 를 같이 쓴다(그 계정으로 두 서비스를 따로 활용신청해야 통한다).
+    tago-url: ${TAGO_URL:https://apis.data.go.kr/1613000}
     # 카카오맵 "대중교통 경로 조회"(2026-12-17) — 전국 · 무료 하루 1,000건. 있으면 이것을 먼저 쓰고
     # 안 되면 위 서울시로 넘어간다. 따로 주지 않으면 카카오톡 알림 키(KAKAO_REST_API_KEY)를 쓴다 —
     # 그 앱에서 카카오맵을 켜 두어야 한다(안 켜면 403 "disabled OPEN_MAP_AND_LOCAL").

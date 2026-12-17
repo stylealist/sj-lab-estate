@@ -902,8 +902,57 @@ POST https://kauth.kakao.com/oauth/token
 - **KTX · 고속버스는 없습니다**(2026-12-17 실측). 서울역 → 부산역은 `NO_RESULTS`, 서울역 → 대전역은 시외버스를
   세 번 갈아타는 174분짜리 길만 왔습니다. 그래서 직선 60km(`TRANSIT_FAR_M`)를 넘으면 응답에 **`far:true`** 를
   붙이고, 결과가 없을 때는 "기차 · 고속버스를 타야 하는 먼 거리는 우리 지도에 그리지 못합니다" 로 답합니다.
-  화면은 `far` 이면 경로가 있어도 카카오맵 · 네이버지도 버튼을 남깁니다(기차 · 고속버스 길은 거기서 봅니다).
+  화면은 `far` 이면서 기차 · 고속버스 길도 못 찾았을 때만 카카오맵 · 네이버지도 버튼을 남깁니다.
 - 시험은 `KakaoTransitParseTest`(실제 응답 모양을 줄여 옮긴 6개).
+
+### 먼 거리는 기차 · 고속버스 시각표로 잇습니다 (2026-12-17)
+
+사용자 지적("강남에서 부산으로 찍었을 때 대중교통 경로가 안내되지 않아")으로 붙였습니다.
+`IntercityPlanner` 가 세 토막으로 잇습니다 — **출발지 → 역(카카오) · 역 → 역(시각표) · 역 → 도착지(카카오)**.
+직선 60km(`far`)를 넘을 때만 돌고, 카카오 길과 함께 빠른 순서로 놓습니다(카카오 길은 하나만 남깁니다).
+
+- **시각표는 공공데이터포털 TAGO 열차정보 · 고속버스정보**(`TagoTimetableClient`)입니다. 열차는 코레일과
+  SRT 가 함께 옵니다(수서 → 부산 41편). **서울시 환승경로와 같은 포털 키**(`estate.transit.service-key`)를 쓰고,
+  그 계정으로 두 서비스를 따로 활용신청해야 합니다(로컬은 예비 키 `APIS_SERVICE_KEY_2` 로 통합니다).
+  - **주소가 바뀌었습니다.** 옛 `TrainInfoService` · `ExpBusInfoService` 는 코드 12("없어진 서비스")이고
+    지금은 `TrainInfo/GetStrtpntAlocFndTrainInfo` · `ExpBusInfo/GetStrtpntAlocFndExpbusInfo` 입니다.
+  - 시각은 열차가 `"yyyyMMddHHmmss"` 글자, 고속버스가 `yyyyMMddHHmm` **숫자**입니다. 요금 0 은 모르는 값으로 둡니다.
+  - 시각표는 6시간 담아 두고 서버 전체 하루 3,000번에서 멈춥니다. 키가 403 이면 한 시간 쉽니다.
+- **역 위치는 TAGO 가 주지 않습니다.** 주요 기차역 79곳 · 고속버스 터미널 46곳을 손으로 고르고 번호는 TAGO,
+  위치는 카카오 장소 검색에서 받아 `transit/intercity-hubs.json` 에 담았습니다(도구 `tools/build-intercity-hubs.py`).
+  **작은 역은 넣지 않습니다** — 가까운 역으로 뽑히면 열차가 거의 서지 않아 시각표가 빕니다.
+  평택지제는 SRT 만 서서 TAGO 에 없습니다. 같은 이름에 번호가 여럿인 터미널은 대표 번호 하나만 씁니다.
+- **역 고르기**: 출발 · 도착 40km 안의 가까운 역(기차 4곳 · 터미널 2곳)을 모두 짝지어 시각표를 묻고,
+  "역까지 어림 시간 + 10분" 뒤에 떠나는 편 중 **가장 일찍 도착하는 편**으로 짝을 고릅니다. 고른 짝만 카카오에
+  실제 길을 물어(호출을 아낍니다) 그 시간으로 편을 다시 고릅니다. 오늘 남은 편이 없으면 내일 첫 편입니다.
+  - **먼저 떠나는 편을 고르면 안 됩니다** — 서울역 14:02 무궁화호(19:53 도착)가 14:19 KTX(16:50 도착)를
+    밀어냈습니다(실제 발생). 기차 후보가 3곳이면 신사동에서 수서역이 빠졌습니다.
+- 응답 경로에 `intercity`(train · express) · `depart_at` · `arrive_at` · `next_day` · `legs_estimated` 가 붙고,
+  기차 · 고속버스 구간(`kind` 가 `train` · `express`)에는 `dep_time` · `arr_time` · `charge` · `later`(다음 편 3개)가
+  붙습니다. **`time_min` 은 지금 떠나면 도착하기까지(기다림 포함)** 입니다. 수서 · 동탄에서 타고 내리는 KTX 등급은
+  `SRT` 로 적습니다. 결과 전체에 `intercity:true` 가 붙으면 화면이 다른 지도 버튼을 거둡니다.
+- 기차 · 고속버스 구간은 **두 역을 곧게 잇습니다**(시각표에 선로 모양이 없습니다). 역까지 길을 카카오에 묻지
+  못하면 어림 시간만 넣고 `legs_estimated:true` 로 알립니다 — 그래도 기차 · 고속버스는 보여 줍니다.
+
+### 자전거 길 · 자세히 보기용 칸 (2026-12-17)
+
+사용자 요청("자전거도 걷기 오른쪽에 추가해줘" · "길찾기 내역을 자세하게 볼 수 있는 팝업이나 모달")으로 붙였습니다.
+
+- **자전거는 `POST /estate/member/route` 의 `mode:"bike"`** 입니다. TMAP 에는 자전거 길이 없어
+  **FOSSGIS 가 운영하는 OpenStreetMap 길찾기**(`routing.openstreetmap.de/routed-bike`, OSRM)를 부릅니다
+  (`BikeRouteClient`). 키가 없고 무료이며 "적당히 쓰기" 조건이라 **서버 전체 하루 2,000구간**에서 멈추고
+  `User-Agent` 에 사이트 주소를 밝힙니다. 주소는 `estate.bike.url`(`BIKE_ROUTE_URL`)입니다.
+  - TMAP 키와 **따로** 켜집니다 — `GET /route/status` 의 `bike_ready`. TMAP 키가 없어도 자전거는 됩니다.
+  - 응답의 `provider` 는 `OSM` 이고 화면이 "© OpenStreetMap 기여자" 를 적습니다. 실측 강남역 → 은마 4,287m · 18분.
+  - 걷기 프로필(`routed-foot`)도 같은 곳에 있지만 쓰지 않습니다 — 걷기는 TMAP 이 더 정확합니다.
+- **차 · 걷기 구간에 `guide`(갈림길 안내 글 목록)가 붙습니다.** TMAP 응답의 점(Point) 마다 있는 `description` 을
+  차례로 모은 것이고(선의 것은 "도로 이름, 거리" 라 겹쳐서 뺍니다) 빈칸을 줄이고 바로 앞과 같은 줄은 버리며
+  60줄에서 자릅니다. 자전거는 OSRM 에 안내를 묻지 않아 빈 목록입니다. 화면의 "자세히 보기" 창이 씁니다.
+- **카카오 대중교통의 탄 구간에 `time_min`(탄 시간) · `stop_count`(정거장 수) · `walk_min`(그 구간을 타려고
+  갈아타며 걷는 시간, 첫 구간은 null)** 이 붙습니다. 기차 · 고속버스 구간의 `time_min` 은 출발 → 도착 시각 차이입니다.
+- 시험: `BikeRouteParseTest`(2) · `TmapParseTest.guideComesFromPointDescriptions` · `KakaoTransitParseTest` 에 새 칸 확인.
+- `GET /member/route/status` 의 `intercity_ready` 가 시각표를 쓸 수 있는지 알립니다.
+- 시험은 `IntercityPlannerTest`(6개) · `TagoTimetableParseTest`(3개).
 
 ### 서울시 환승경로 (대비 동작)
 

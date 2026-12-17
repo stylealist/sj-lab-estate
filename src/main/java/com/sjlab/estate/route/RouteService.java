@@ -85,6 +85,10 @@ public class RouteService {
     private final SeoulTransitClient transit;
     private final KakaoTransitClient kakao;
     private final TransitShapes shapes;
+    private final IntercityPlanner intercity;
+    private final BikeRouteClient bike;
+    /** 기차 · 고속버스 경로의 역까지 · 역에서 길(카카오). 같은 역을 오가는 일이 많아 30분 담아 둔다. */
+    private final Map<String, CachedLeg> intercityLegs = new ConcurrentHashMap<>();
     private final AtomicInteger kakaoTotal = new AtomicInteger();
     /** 키가 막혔거나(401 · 403) 한도를 넘었으면 그때까지 카카오에 묻지 않고 서울시로 간다. */
     private volatile long kakaoBlockedUntil = 0;
@@ -107,7 +111,10 @@ public class RouteService {
     private final Map<String, CachedPlaces> placeCache = new ConcurrentHashMap<>();
     private volatile LocalDate usageDay = LocalDate.now(SEOUL);
 
-    public RouteService(TmapClient tmap, SeoulTransitClient transit, KakaoTransitClient kakao, TransitShapes shapes) {
+    public RouteService(TmapClient tmap, SeoulTransitClient transit, KakaoTransitClient kakao, TransitShapes shapes,
+            IntercityPlanner intercity, BikeRouteClient bike) {
+        this.intercity = intercity;
+        this.bike = bike;
         this.kakao = kakao;
         this.shapes = shapes;
         this.tmap = tmap;
@@ -116,6 +123,8 @@ public class RouteService {
 
     /** 화면에 내보낼 모양 그대로 담는다(실제 길까지 붙인 뒤) — 다시 꺼낼 때 모양을 또 구하지 않는다. */
     private record CachedTransit(long at, String provider, List<Map<String, Object>> paths) {}
+
+    private record CachedLeg(long at, IntercityPlanner.Leg leg) {}
 
     /**
      * 대중교통 경로(2026-12-17). 실패도 대부분 <b>200 + {@code ok:false} + 이유</b>로 답한다 —
@@ -188,6 +197,20 @@ public class RouteService {
                 }
             }
         }
+        // ②' 먼 거리는 기차 · 고속버스 경로를 더한다(2026-12-17). 카카오 대중교통에 둘 다 없어 서울 → 부산이
+        //     "결과 없음" 이었다. 카카오 길과 함께 빠른 순서로 놓는다.
+        List<Map<String, Object>> intercityPaths = List.of();
+        if (far && intercity.isConfigured()) {
+            intercityPaths = intercity.plan(a, b, java.time.LocalDateTime.now(SEOUL), this::intercityLeg);
+            if (!intercityPaths.isEmpty()) {
+                List<Map<String, Object>> merged = new ArrayList<>(intercityPaths);
+                // 카카오 길은 하나만 남긴다 — 서울 → 대전이 시외버스를 갈아타는 비슷한 길 세 줄이었다
+                if (paths != null && !paths.isEmpty()) merged.add(paths.get(0));
+                merged.sort((x, y) -> Integer.compare((Integer) x.get("time_min"), (Integer) y.get("time_min")));
+                paths = new ArrayList<>(merged.subList(0, Math.min(merged.size(), TRANSIT_PATHS + 1)));
+                if (provider == null) provider = kakaoOn ? "KAKAO" : "SEOUL";
+            }
+        }
         // ② 서울시(수도권) — 카카오를 쓸 수 없을 때만
         if (paths == null) {
             if (!seoulOn || !inArea) {
@@ -215,6 +238,44 @@ public class RouteService {
         return answer(result, provider, paths, far);
     }
 
+    /**
+     * 기차 · 고속버스 경로의 앞뒤 길(역까지 · 역에서). 걸어갈 거리면 걷기, 아니면 카카오 대중교통의 가장 빠른 길이다.
+     * 카카오를 쓸 수 없으면(막힘 · 한도 · 결과 없음) 어림 시간만 담는다 — 그래도 기차 · 고속버스는 보여 준다.
+     */
+    private IntercityPlanner.Leg intercityLeg(double[] from, double[] to) {
+        double m = meters(from, to);
+        if (m < TRANSIT_MIN_M) {
+            return new IntercityPlanner.Leg((int) Math.ceil(m / 80), 0, List.of(), false);
+        }
+        String key = round(from[0]) + "," + round(from[1]) + ">" + round(to[0]) + "," + round(to[1]);
+        long now = System.currentTimeMillis();
+        CachedLeg hit = intercityLegs.get(key);
+        if (hit != null && now - hit.at() < 30 * 60 * 1000L) return hit.leg();
+        IntercityPlanner.Leg leg = null;
+        if (kakao.isConfigured() && now >= kakaoBlockedUntil && kakaoTotal.incrementAndGet() <= KAKAO_TRANSIT_DAILY) {
+            try {
+                List<Map<String, Object>> found = kakao.route(from[0], from[1], to[0], to[1], 1);
+                if (!found.isEmpty()) {
+                    Map<String, Object> best = found.get(0);
+                    @SuppressWarnings("unchecked")
+                    List<Map<String, Object>> rides = (List<Map<String, Object>>) best.get("rides");
+                    Object fare = best.get("fare");
+                    leg = new IntercityPlanner.Leg(((Number) best.get("time_min")).intValue(),
+                            fare instanceof Number number ? number.intValue() : null, rides, false);
+                }
+            } catch (SeoulTransitClient.TransitException e) {
+                if ("KEY_REJECTED".equals(e.code())) kakaoBlockedUntil = now + 10 * 60 * 1000L;
+                else if ("QUOTA_EXCEEDED".equals(e.code())) kakaoTotal.set(KAKAO_TRANSIT_DAILY + 1);
+            }
+        }
+        if (leg == null) {
+            return new IntercityPlanner.Leg(IntercityPlanner.estimateMinutes(m), null, List.of(), true);
+        }
+        if (intercityLegs.size() >= CACHE_MAX) intercityLegs.clear();
+        intercityLegs.put(key, new CachedLeg(now, leg));
+        return leg;
+    }
+
     private static Map<String, Object> answer(
             Map<String, Object> result, String provider, List<Map<String, Object>> paths, boolean far) {
         result.put("provider", provider);
@@ -229,6 +290,8 @@ public class RouteService {
         result.put("reason", "OK");
         result.put("message", "");
         result.put("paths", paths);
+        // 기차 · 고속버스 경로가 들어 있는지 — 화면은 그때 "먼 거리라 빠져 있다" 는 안내와 다른 지도 버튼을 거둔다
+        result.put("intercity", paths.stream().anyMatch(path -> path.get("intercity") != null));
         return result;
     }
 
@@ -525,22 +588,26 @@ public class RouteService {
         result.put("transit_provider", kakao.isConfigured() ? "KAKAO" : "SEOUL");
         // 카카오가 있으면 전국, 서울시만 있으면 수도권
         result.put("transit_nationwide", kakao.isConfigured());
+        // 먼 거리 기차 · 고속버스(TAGO 시각표, 서울시와 같은 포털 키)
+        result.put("intercity_ready", intercity.isConfigured());
+        // 자전거는 키가 없다(OpenStreetMap 무료 서버) — TMAP 키가 없어도 쓸 수 있다
+        result.put("bike_ready", bike.isConfigured());
         return result;
     }
 
     /**
      * 구간별 길을 찾는다.
      *
-     * @param mode  {@code walk} · {@code car}
+     * @param mode  {@code walk} · {@code car} · {@code bike}(자전거는 TMAP 이 아니라 OpenStreetMap 자전거 경로, 2026-12-17)
      * @param stops 돌 순서대로 {@code {lon, lat}}
      */
     public Map<String, Object> route(String username, String mode, List<Map<String, Object>> stops) {
-        if (!tmap.isConfigured()) {
+        if (!"walk".equals(mode) && !"car".equals(mode) && !"bike".equals(mode)) {
+            throw new EstateController.BadRequestException("INVALID_MODE", "mode 는 walk · car · bike 중 하나입니다.");
+        }
+        if ("bike".equals(mode) ? !bike.isConfigured() : !tmap.isConfigured()) {
             throw new EstateController.NotReadyException(
                     "NOT_CONFIGURED", "길찾기 키가 없어 실제 길을 찾을 수 없습니다.");
-        }
-        if (!"walk".equals(mode) && !"car".equals(mode)) {
-            throw new EstateController.BadRequestException("INVALID_MODE", "mode 는 walk · car 중 하나입니다.");
         }
         if (stops == null || stops.size() < 2) {
             throw new EstateController.BadRequestException("TOO_FEW_STOPS", "두 곳 이상이어야 길을 찾을 수 있습니다.");
@@ -571,6 +638,7 @@ public class RouteService {
                 leg.put("time_s", Math.round(found.timeS()));
                 if ("car".equals(mode) && found.taxiFare() != null) leg.put("taxi_fare", found.taxiFare());
                 leg.put("path", thin(found.path()));
+                leg.put("guide", found.guide());
                 totalDistance += found.distanceM();
                 totalTime += found.timeS();
             } catch (TmapClient.TmapException e) {
@@ -584,7 +652,7 @@ public class RouteService {
 
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("mode", mode);
-        result.put("provider", "TMAP");
+        result.put("provider", "bike".equals(mode) ? "OSM" : "TMAP");
         result.put("complete", complete);
         result.put("total_distance_m", Math.round(totalDistance));
         result.put("total_time_s", Math.round(totalTime));
@@ -601,7 +669,9 @@ public class RouteService {
             return hit.leg();
         }
         countUsage(username);
-        TmapClient.Leg found = tmap.route(mode, from[0], from[1], to[0], to[1]);
+        TmapClient.Leg found = "bike".equals(mode)
+                ? bike.route(from[0], from[1], to[0], to[1])
+                : tmap.route(mode, from[0], from[1], to[0], to[1]);
         if (cache.size() >= CACHE_MAX) {
             cache.entrySet().removeIf(e -> now - e.getValue().at() >= CACHE_TTL_MS);
             if (cache.size() >= CACHE_MAX) cache.clear();

@@ -135,7 +135,18 @@ public class TmapClient {
     }
 
     /** 한 구간의 결과. 실패하면 {@link TmapException}. */
-    public record Leg(double distanceM, double timeS, Integer taxiFare, List<double[]> path) {}
+    /**
+     * {@code guide} 는 갈림길마다의 안내 글이다("역삼역사거리에서 우회전 후 테헤란로를 따라 500m 이동").
+     * 자세히 보기 창에 쓴다(2026-12-17). 자전거(OpenStreetMap)는 안내 글이 없어 빈 목록이다.
+     */
+    public record Leg(double distanceM, double timeS, Integer taxiFare, List<double[]> path, List<String> guide) {
+        public Leg(double distanceM, double timeS, Integer taxiFare, List<double[]> path) {
+            this(distanceM, timeS, taxiFare, path, List.of());
+        }
+    }
+
+    /** 안내 글은 이만큼까지만 — 긴 차 길은 수백 줄이 된다. */
+    static final int GUIDE_MAX = 60;
 
     /** TMAP 을 부르다 실패했다. {@code code} 는 화면이 이유를 가르는 데 쓴다. */
     public static class TmapException extends RuntimeException {
@@ -319,8 +330,18 @@ public class TmapClient {
         Double time = null;
         Integer taxi = null;
         List<double[]> path = new ArrayList<>();
+        List<String> guide = new ArrayList<>();
         for (Object item : features) {
             if (!(item instanceof Map<?, ?> feature)) continue;
+            // 점(Point) 의 description 이 갈림길 안내다 — 선(LineString) 의 것은 "도로 이름, 거리" 라 겹친다
+            if (feature.get("geometry") instanceof Map<?, ?> g && "Point".equals(g.get("type"))
+                    && feature.get("properties") instanceof Map<?, ?> pointProps
+                    && pointProps.get("description") instanceof String text) {
+                String line = text.replaceAll("\\s+", " ").trim();
+                if (!line.isEmpty() && guide.size() < GUIDE_MAX && (guide.isEmpty() || !guide.get(guide.size() - 1).equals(line))) {
+                    guide.add(line);
+                }
+            }
             if (feature.get("properties") instanceof Map<?, ?> props) {
                 if (distance == null) distance = number(props.get("totalDistance"));
                 if (time == null) time = number(props.get("totalTime"));
@@ -351,7 +372,7 @@ public class TmapClient {
         if (distance == null || time == null) {
             throw new TmapException("NO_ROUTE", "길찾기 결과에 거리·시간이 없습니다.");
         }
-        return new Leg(distance, time, taxi, path);
+        return new Leg(distance, time, taxi, path, guide);
     }
 
     private static Double number(Object value) {

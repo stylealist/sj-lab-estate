@@ -139,9 +139,15 @@ public class KakaoTransitClient {
             List<Map<String, Object>> rides = new ArrayList<>();
             List<List<String>> rideAlso = new ArrayList<>();
             StringBuilder signature = new StringBuilder();
+            // 갈아타며 걷는 시간(초) — 다음 탄 구간에 walk_min 으로 붙인다(자세히 보기 창, 2026-12-17)
+            double walkSeconds = 0;
             for (JsonNode step : route.path("steps")) {
                 JsonNode p = step.path("properties");
                 String type = p.path("type").asText("");
+                if ("WALKING".equals(type)) {
+                    walkSeconds += p.path("time").asDouble(0);
+                    continue;
+                }
                 if (!"BUS".equals(type) && !"SUBWAY".equals(type)) continue;
                 List<double[]> points = points(step.path("path").path("points"));
                 if (points.size() < 2) continue;
@@ -172,6 +178,12 @@ public class KakaoTransitClient {
                 ride.put("to_lat", last[1]);
                 ride.put("shape", RouteService.thin(points));
                 ride.put("shape_source", "kakao");
+                // 자세히 보기 창에 쓰는 값 — 탄 시간 · 지나는 정거장 수 · 앞서 걸은 시간(갈아탈 때만 온다)
+                double seconds = p.path("time").asDouble(0);
+                ride.put("time_min", seconds > 0 ? (int) Math.max(1, Math.round(seconds / 60.0)) : null);
+                ride.put("stop_count", stops.size() >= 2 ? stops.size() - 1 : null);
+                ride.put("walk_min", rides.isEmpty() || walkSeconds <= 0 ? null : (int) Math.max(1, Math.round(walkSeconds / 60.0)));
+                walkSeconds = 0;
                 rides.add(ride);
                 rideAlso.add(names.size() > 1 ? names.subList(1, names.size()) : List.of());
                 signature.append(kind).append('|').append(fromName).append('|').append(toName).append(';');

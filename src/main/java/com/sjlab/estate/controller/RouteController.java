@@ -80,7 +80,7 @@ public class RouteController {
     }
 
     /**
-     * 본문: {@code {"mode": "walk"|"car", "stops": [{"lon": .., "lat": ..}, ...]}} — 돌 순서대로.
+     * 본문: {@code {"mode": "walk"|"car"|"bike", "stops": [{"lon": .., "lat": ..}, ...]}} — 돌 순서대로.
      */
     @PostMapping
     @SuppressWarnings("unchecked")

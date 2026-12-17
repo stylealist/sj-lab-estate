@@ -53,6 +53,12 @@ class KakaoTransitParseTest {
         assertEquals("대치", rides.get(1).get("to_name"));
         assertEquals("kakao", rides.get(1).get("shape_source"));
         assertEquals(3, ((List<?>) rides.get(1).get("shape")).size());
+        // 자세히 보기 창용 — 탄 시간 · 정거장 수 · 갈아타며 걸은 시간(첫 구간에는 없다)
+        assertEquals(5, rides.get(0).get("time_min"));
+        assertEquals(1, rides.get(0).get("stop_count"));
+        assertEquals(null, rides.get(0).get("walk_min"));
+        assertEquals(2, rides.get(1).get("stop_count"));
+        assertEquals(5, rides.get(1).get("walk_min"));
     }
 
     @Test
