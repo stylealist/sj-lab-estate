@@ -534,51 +534,92 @@ public class MemberService {
                         + "       to_char(f.reg_date, 'YYYY-MM-DD HH24:MI:SS') as reg_date,"
                         + "       n.note,"
                         + "       c.lon, c.lat, c.build_year,"
-                        + "       coalesce(t.last_ymd, 0)  as trade_last_ymd,"
+                        + "       coalesce(tl.ymd, 0)      as trade_last_ymd,"
                         + "       coalesce(t.new_count, 0) as trade_new_count,"
-                        + "       t.last_amount            as trade_last_amount,"
-                        + "       coalesce(r.last_ymd, 0)  as rent_last_ymd,"
+                        + "       tl.amount                as trade_last_amount,"
+                        + "       coalesce(rl.ymd, 0)      as rent_last_ymd,"
                         + "       coalesce(r.new_count, 0) as rent_new_count,"
-                        + "       r.last_amount            as rent_last_amount"
+                        + "       rj.amount                as rent_last_amount"
                         + (withTarget ? targetSelect() : "")
                         + "  from member.estate_favorite f"
                         + "  left join member.estate_note n"
                         + "    on n.username = f.username and n.apt_seq = f.apt_seq"
                         + "  left join estate.apt_complex c on c.apt_seq = f.apt_seq"
+                        + "  left join lateral (" + latestDeal("apt_trade", "x.deal_amount", "") + ") tl on true"
                         + "  left join lateral ("
-                        + "       select max(x.deal_year * 10000 + x.deal_month * 100 + x.deal_day) as last_ymd,"
-                        + "              count(*) filter ("
+                        + "       select count(*) filter ("
                         + "                 where x.deal_year * 10000 + x.deal_month * 100 + x.deal_day"
-                        + "                       > f.seen_deal_ymd) as new_count,"
-                        // 최근 거래가 — 목표가와 나란히 보여 줘야 "얼마나 남았나" 가 읽힌다.
-                        // 날짜를 앞에 둔 배열의 max 라 **가장 최근 거래의 금액**이고, 정렬이 없어
-                        // 건수가 많은 단지(1.4만 건)에서도 한 번 훑는 비용 그대로다.
-                        + "              (max(array[(x.deal_year * 10000 + x.deal_month * 100"
-                        + "                          + x.deal_day)::bigint, x.deal_amount]))[2] as last_amount"
+                        + "                       > f.seen_deal_ymd) as new_count"
                         + (withTarget ? targetAggregate("x.deal_amount",
                                 "coalesce(f.target_kind, 'trade') = 'trade'", "") : "")
                         + "         from estate.apt_trade x"
                         + "        where x.sgg_cd = coalesce(f.sgg_cd, left(f.apt_seq, 5))"
-                        + "          and x.apt_seq = f.apt_seq) t on true"
+                        + "          and x.apt_seq = f.apt_seq"
+                        + "          and " + sinceBase(withTarget) + ") t on true"
+                        // 전월세의 "최근 금액" 은 **전세 보증금**이다(월세 보증금과 섞으면 읽히지 않는다).
+                        // 그래서 최근 계약일(rl)과 최근 전세(rj)를 따로 고른다.
+                        + "  left join lateral (" + latestDeal("apt_rent", "x.deposit", "") + ") rl on true"
                         + "  left join lateral ("
-                        + "       select max(x.deal_year * 10000 + x.deal_month * 100 + x.deal_day) as last_ymd,"
-                        + "              count(*) filter ("
+                        + latestDeal("apt_rent", "x.deposit", " and x.monthly_rent = 0") + ") rj on true"
+                        + "  left join lateral ("
+                        + "       select count(*) filter ("
                         + "                 where x.deal_year * 10000 + x.deal_month * 100 + x.deal_day"
-                        + "                       > f.seen_deal_ymd) as new_count,"
-                        // 전월세의 "최근 금액" 은 **전세 보증금**이다(월세 보증금과 섞으면 읽히지 않는다)
-                        + "              (max(array[(x.deal_year * 10000 + x.deal_month * 100"
-                        + "                          + x.deal_day)::bigint, x.deposit])"
-                        + "                 filter (where x.monthly_rent = 0))[2] as last_amount"
+                        + "                       > f.seen_deal_ymd) as new_count"
                         + (withTarget ? targetAggregate("x.deposit",
                                 "f.target_kind = 'jeonse'", " and x.monthly_rent = 0") : "")
                         + "         from estate.apt_rent x"
                         + "        where x.sgg_cd = coalesce(f.sgg_cd, left(f.apt_seq, 5))"
-                        + "          and x.apt_seq = f.apt_seq) r on true"
+                        + "          and x.apt_seq = f.apt_seq"
+                        + "          and " + sinceBase(withTarget) + ") r on true"
                         + " where f.username = ?"
                         + (onlyTargets ? "   and f.target_amount is not null" : "")
                         + " order by f.reg_date desc"
                         + " limit " + FAVORITE_MAX;
         return jdbc().queryForList(sql, username);
+    }
+
+    /** 그 단지의 가장 최근 계약일(자리표 {@code ?} 두 개: 시군구 · 단지). 최근 한 건만 읽는다. */
+    private static String latestYmd(String table) {
+        return "(select deal_year * 10000 + deal_month * 100 + deal_day from estate." + table
+                + " where sgg_cd = ? and apt_seq = ?"
+                + " order by deal_year desc, deal_month desc, deal_day desc limit 1)";
+    }
+
+    /**
+     * 그 단지의 <b>가장 최근 거래 한 건</b>(계약일 · 금액)을 고르는 {@code lateral} 본문(2026-12-17).
+     *
+     * <p>종전에는 단지의 거래 <b>전부</b>를 {@code max(array[...])} 로 훑었다. 관심 단지 12곳이면
+     * 매매 1.5만 건 · 전월세 6만 건을 흩어진 자리에서 읽어 <b>목록 하나에 6~15초</b>였고, 게이트웨이가
+     * 기다리다 502 를 냈다(사용자 지적: "내 임장 노트가 너무 느려"). 인덱스
+     * {@code (sgg_cd, apt_seq, deal_year desc, deal_month desc)} 순서대로 <b>맨 앞 한 달치</b>만
+     * 읽으면 되므로 단지 하나에 1ms 안쪽이다. 같은 날 거래가 여럿이면 큰 금액을 고른다(종전
+     * {@code max(array)} 와 같은 결과).
+     */
+    private static String latestDeal(String table, String amountExpr, String extraCond) {
+        return "select x.deal_year * 10000 + x.deal_month * 100 + x.deal_day as ymd, " + amountExpr + " as amount"
+                + "  from estate." + table + " x"
+                + " where x.sgg_cd = coalesce(f.sgg_cd, left(f.apt_seq, 5))"
+                + "   and x.apt_seq = f.apt_seq" + extraCond
+                + " order by x.deal_year desc, x.deal_month desc, x.deal_day desc, " + amountExpr + " desc nulls last"
+                + " limit 1";
+    }
+
+    /**
+     * "기준일 뒤의 거래" 만 읽게 좁히는 조건(2026-12-17). 새 거래는 담은(열어 본) 날 뒤의 것이고
+     * 목표가 도달은 목표를 정한 날 뒤의 것이라, <b>둘 중 이른 날이 있는 달부터</b>만 읽으면 된다.
+     *
+     * <p>{@code (deal_year, deal_month) >= (연, 월)} 은 <b>행 비교라 인덱스 범위 조건이 된다</b>
+     * (실행 계획에서 Index Cond 로 확인). 날짜를 {@code 연*10000+...} 식으로 만들어 비교하면
+     * 인덱스를 못 탄다 — 이 서비스의 "기간을 식으로 비교하지 말 것" 규칙과 같은 이야기다.
+     * 기준일이 둘 다 없으면 비교가 null 이 되어 한 건도 읽지 않는데, 그때는 세는 값도 원래 0 이다.
+     * 목표가를 끈 단지는 {@code target_base_ymd} 가 0 으로 남아 있으므로 <b>목표가가 있을 때만</b> 넣는다
+     * (0 을 넣으면 처음부터 다 읽는다).
+     */
+    private static String sinceBase(boolean withTarget) {
+        String base = withTarget
+                ? "least(f.seen_deal_ymd, case when f.target_amount is not null then f.target_base_ymd end)"
+                : "f.seen_deal_ymd";
+        return "(x.deal_year, x.deal_month) >= (" + base + " / 10000, " + base + " / 100 % 100)";
     }
 
     /**
@@ -683,10 +724,8 @@ public class MemberService {
                 "insert into member.estate_favorite"
                         + " (username, apt_seq, property_type, sgg_cd, umd_nm, apt_nm, seen_deal_ymd, seen_at)"
                         + " values (?, ?, ?, ?, ?, ?, greatest("
-                        + "   coalesce((select max(deal_year * 10000 + deal_month * 100 + deal_day)"
-                        + "               from estate.apt_trade where sgg_cd = ? and apt_seq = ?), 0),"
-                        + "   coalesce((select max(deal_year * 10000 + deal_month * 100 + deal_day)"
-                        + "               from estate.apt_rent  where sgg_cd = ? and apt_seq = ?), 0)), now())"
+                        + "   coalesce(" + latestYmd("apt_trade") + ", 0),"
+                        + "   coalesce(" + latestYmd("apt_rent") + ", 0)), now())"
                         + " on conflict (username, apt_seq) do nothing";
         jdbc().update(sql, username, aptSeq, propertyType, sggCd, umdNm, aptNm,
                 sggCd, aptSeq, sggCd, aptSeq);
@@ -735,10 +774,8 @@ public class MemberService {
         String sql =
                 "update member.estate_favorite"
                         + "    set seen_deal_ymd = greatest("
-                        + "          coalesce((select max(deal_year * 10000 + deal_month * 100 + deal_day)"
-                        + "                      from estate.apt_trade where sgg_cd = ? and apt_seq = ?), 0),"
-                        + "          coalesce((select max(deal_year * 10000 + deal_month * 100 + deal_day)"
-                        + "                      from estate.apt_rent  where sgg_cd = ? and apt_seq = ?), 0)),"
+                        + "          coalesce(" + latestYmd("apt_trade") + ", 0),"
+                        + "          coalesce(" + latestYmd("apt_rent") + ", 0)),"
                         + "        seen_at = now()"
                         + "  where username = ? and apt_seq = ?";
         int changed = jdbc().update(sql, sggCd, aptSeq, sggCd, aptSeq, username, aptSeq);
@@ -821,10 +858,8 @@ public class MemberService {
                         + "    set target_amount = ?, target_kind = ?, target_dir = ?, target_pyeong = ?,"
                         + "        target_at = now(),"
                         + "        target_base_ymd = greatest("
-                        + "          coalesce((select max(deal_year * 10000 + deal_month * 100 + deal_day)"
-                        + "                      from estate.apt_trade where sgg_cd = ? and apt_seq = ?), 0),"
-                        + "          coalesce((select max(deal_year * 10000 + deal_month * 100 + deal_day)"
-                        + "                      from estate.apt_rent  where sgg_cd = ? and apt_seq = ?), 0))"
+                        + "          coalesce(" + latestYmd("apt_trade") + ", 0),"
+                        + "          coalesce(" + latestYmd("apt_rent") + ", 0))"
                         + "  where username = ? and apt_seq = ?",
                 amount, kindValue, dirValue, pyeong, sggCd, aptSeq, sggCd, aptSeq, username, aptSeq);
         requireFavoriteChanged(changed);
@@ -953,20 +988,28 @@ public class MemberService {
                         + "    on k.username = f.username and k.enabled and k.notify_new_deal"
                         + "  left join estate.apt_complex c on c.apt_seq = f.apt_seq"
                         + "  left join lateral ("
-                        + "       select max(array[(x.deal_year * 10000 + x.deal_month * 100"
+                        + "       select array[(x.deal_year * 10000 + x.deal_month * 100"
                         + "                         + x.deal_day)::numeric, x.deal_amount::numeric,"
-                        + "                        round(x.exclu_use_ar / 3.3058 / 0.75)]) as latest"
+                        + "                        round(x.exclu_use_ar / 3.3058 / 0.75)] as latest"
                         + "         from estate.apt_trade x"
                         + "        where x.sgg_cd = coalesce(f.sgg_cd, left(f.apt_seq, 5))"
-                        + "          and x.apt_seq = f.apt_seq) t on true"
+                        + "          and x.apt_seq = f.apt_seq"
+                        // 최근 한 건만 읽는다(2026-12-17) — 종전 max(array) 는 단지 거래 전부를 훑었다
+                        + "        order by x.deal_year desc, x.deal_month desc, x.deal_day desc,"
+                        + "                 x.deal_amount desc nulls last, x.exclu_use_ar desc nulls last"
+                        + "        limit 1) t on true"
                         + "  left join lateral ("
-                        + "       select max(array[(x.deal_year * 10000 + x.deal_month * 100"
+                        + "       select array[(x.deal_year * 10000 + x.deal_month * 100"
                         + "                         + x.deal_day)::numeric, x.deposit::numeric,"
                         + "                        round(x.exclu_use_ar / 3.3058 / 0.75),"
-                        + "                        x.monthly_rent::numeric]) as latest"
+                        + "                        x.monthly_rent::numeric] as latest"
                         + "         from estate.apt_rent x"
                         + "        where x.sgg_cd = coalesce(f.sgg_cd, left(f.apt_seq, 5))"
-                        + "          and x.apt_seq = f.apt_seq) r on true) q"
+                        + "          and x.apt_seq = f.apt_seq"
+                        + "        order by x.deal_year desc, x.deal_month desc, x.deal_day desc,"
+                        + "                 x.deposit desc nulls last, x.exclu_use_ar desc nulls last,"
+                        + "                 x.monthly_rent desc nulls last"
+                        + "        limit 1) r on true) q"
                         + " where greatest(q.trade_ymd, q.rent_ymd) > q.base_ymd"
                         // 사람끼리 묶어 한 통으로 보내므로 같은 사람의 줄이 붙어 나와야 한다.
                         + " order by q.username, greatest(q.trade_ymd, q.rent_ymd) desc"
