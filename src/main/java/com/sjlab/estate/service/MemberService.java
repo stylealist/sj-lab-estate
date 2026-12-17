@@ -79,6 +79,16 @@ public class MemberService {
     private volatile boolean reviewAskingReady = false;
     private volatile long reviewAskingProbedAt = 0L;
 
+    /**
+     * 매물 여러 개(2026-12-17, `member.estate_review_listing` + `estate_review.listing_count`).
+     * 없으면 호가는 예전처럼 기록 한 줄에 하나다.
+     */
+    private volatile boolean reviewListingReady = false;
+    private volatile long reviewListingProbedAt = 0L;
+
+    /** 매물 저장(지우고 다시 넣기)을 한 덩어리로 묶는다. 회원 DataSource 에 붙여 처음 쓸 때 만든다. */
+    private volatile org.springframework.transaction.support.TransactionTemplate memberTx;
+
     /** 임장 계획 표(2026-12-15). 또 하나 느는 표라 역시 따로 확인한다. */
     private volatile boolean planReady = false;
     private volatile long planProbedAt = 0L;
@@ -153,6 +163,11 @@ public class MemberService {
           호가 영역만 숨기고 점수·한 줄평·사진·비교는 그대로 쓴다.
         */
         result.put("review_asking_ready", ready && reviewAskingColumnsReady());
+        /*
+          매물 여러 개(`db/estate/estate_member_review_listing.sql`, 2026-12-17). 없으면 임장
+          기록 창이 호가를 한 건만 받는다 — 기록 응답의 `listing_max` 로도 알린다.
+        */
+        result.put("review_listing_ready", ready && reviewListingTableReady());
         return result;
     }
 
@@ -304,6 +319,41 @@ public class MemberService {
             reviewAskingReady = false;
         }
         return reviewAskingReady;
+    }
+
+    /**
+     * 매물 표와 기록 표의 매물 수 칸이 <b>둘 다</b> 있는지(한 스크립트가 함께 만든다).
+     * 호가 칸이 먼저 있어야 한다 — 스크립트가 그 칸을 옮겨 적고 빈 행 제약도 그 칸을 센다.
+     */
+    private boolean reviewListingTableReady() {
+        if (reviewListingReady) {
+            return true;
+        }
+        if (!reviewAskingColumnsReady()) {
+            return false;
+        }
+        if (System.currentTimeMillis() - reviewListingProbedAt < PROBE_TTL_MS) {
+            return false;
+        }
+        reviewListingProbedAt = System.currentTimeMillis();
+        JdbcTemplate jdbcTemplate = jdbcProvider.getIfAvailable();
+        if (jdbcTemplate == null) {
+            return false;
+        }
+        try {
+            Integer found = jdbcTemplate.queryForObject(
+                    "select count(*) from information_schema.columns"
+                            + " where (table_schema = 'member' and table_name = 'estate_review_listing'"
+                            + "        and column_name = 'listing_id')"
+                            + "    or (table_schema = 'member' and table_name = 'estate_review'"
+                            + "        and column_name = 'listing_count')",
+                    Integer.class);
+            reviewListingReady = found != null && found == 2;
+        } catch (RuntimeException e) {
+            log.info("매물 표 확인 실패: {}", e.getClass().getSimpleName());
+            reviewListingReady = false;
+        }
+        return reviewListingReady;
     }
 
     /** 임장 사진·동영상 표가 있는지. 점수 표와 같은 규칙으로 확인한다. */
@@ -1271,14 +1321,39 @@ public class MemberService {
           버리면 사람은 적었는데 아무 말 없이 사라진다. 화면이 그 영역을 숨기므로 값도 오지 않는다.
         */
         boolean askingReady = reviewAskingColumnsReady();
-        Long askingPrice = askingReady ? reviewAskingPrice(body) : null;
-        Integer askingPyeong = askingReady ? reviewAskingPyeong(body) : null;
-        String agentNm = askingReady ? reviewText(body, "agent_nm", 60, "AGENT_NM_TOO_LONG") : null;
-        String agentTel = askingReady ? reviewText(body, "agent_tel", 30, "AGENT_TEL_TOO_LONG") : null;
-        String agentMemo = askingReady ? reviewText(body, "agent_memo", 300, "AGENT_MEMO_TOO_LONG") : null;
+        /*
+          매물 여러 개(2026-12-17). 화면은 `listings` 목록으로 보낸다.
+          - 표가 있으면: 목록을 통째로 바꿔 넣고 예전 호가 칸은 비운다(옮겨 적기는 스크립트가 했다).
+          - 표가 없으면: 한 건만 받아 예전 호가 칸에 적는다. 두 건 이상이면 400 — 조용히
+            버리면 적은 사람이 모른다.
+          - `listings` 가 아예 없으면(옛 화면): 표가 있을 때는 매물을 건드리지 않는다. 옛 화면은
+            빈 호가 칸도 함께 보내므로, 그것으로 바꿔 넣으면 새 화면에서 적은 매물이 지워진다.
+        */
+        boolean listingReady = askingReady && reviewListingTableReady();
+        boolean hasListingKey = body != null && body.containsKey("listings");
+        List<Map<String, Object>> listings = hasListingKey ? reviewListings(body) : List.of();
+        boolean replaceListings = listingReady && hasListingKey;
+        Map<String, Object> legacy = body;
+        if (askingReady && !listingReady && hasListingKey) {
+            if (listings.size() > 1) {
+                throw new EstateController.BadRequestException(
+                        "LISTING_NOT_READY", "아직 매물을 하나만 적을 수 있습니다.");
+            }
+            legacy = listings.isEmpty() ? Map.of() : listings.get(0);
+        }
+        boolean writeLegacy = askingReady && !listingReady;
+        Long askingPrice = writeLegacy ? reviewAskingPrice(legacy) : null;
+        Integer askingPyeong = writeLegacy ? reviewAskingPyeong(legacy) : null;
+        String agentNm = writeLegacy ? reviewText(legacy, "agent_nm", 60, "AGENT_NM_TOO_LONG") : null;
+        String agentTel = writeLegacy ? reviewText(legacy, "agent_tel", 30, "AGENT_TEL_TOO_LONG") : null;
+        String agentMemo = writeLegacy ? reviewText(legacy, "agent_memo", 300, "AGENT_MEMO_TOO_LONG") : null;
         boolean anyAsking = askingPrice != null || askingPyeong != null
                 || StringUtils.hasText(agentNm) || StringUtils.hasText(agentTel)
                 || StringUtils.hasText(agentMemo);
+        if (listingReady) {
+            // 바꿔 넣지 않는 경우(옛 화면)에는 이미 있는 매물이 남으므로 그것을 센다
+            anyAsking = replaceListings ? !listings.isEmpty() : countListings(username, aptSeq) > 0;
+        }
         Object remarkRaw = body == null ? null : body.get("remark");
         String remark = remarkRaw == null ? "" : String.valueOf(remarkRaw).trim();
         if (remark.length() > REVIEW_REMARK_MAX) {
@@ -1314,9 +1389,18 @@ public class MemberService {
           호가 칸도 **같은 방식으로 문장에 끼운다**(칸이 없으면 통째로 빠진다). 점수처럼
           목록 한 곳에서 꺼내 쓰므로 칸을 더할 때 세 군데(칸·값·갱신)가 어긋나지 않는다.
         */
-        java.util.List<String> askingCols = askingReady
+        java.util.List<String> askingCols = new ArrayList<>(askingReady
                 ? java.util.List.of("asking_price", "asking_pyeong", "agent_nm", "agent_tel", "agent_memo")
-                : java.util.List.<String>of();
+                : java.util.List.<String>of());
+        /*
+          옛 화면이 보낸 저장(매물을 건드리지 않는 경우)에는 예전 호가 칸과 매물 수를 그대로 둔다.
+          그 밖에는 매물 수를 적는다 — 빈 행 금지 제약이 이 칸을 세서, 매물만 적은 기록이 남는다.
+        */
+        if (listingReady && !replaceListings) {
+            askingCols.clear();
+        } else if (listingReady) {
+            askingCols.add("listing_count");
+        }
         for (String key : askingCols) {
             cols.append(key).append(", ");
             vals.append("?, ");
@@ -1329,26 +1413,40 @@ public class MemberService {
         for (String key : columns) {
             args.add(scores.get(key));
         }
-        if (askingReady) {
+        if (!askingCols.isEmpty()) {
+            // 표가 있으면 예전 칸은 null 로 비운다(위에서 writeLegacy 가 거짓이라 모두 null)
             args.add(askingPrice);
             args.add(askingPyeong);
             args.add(StringUtils.hasText(agentNm) ? agentNm : null);
             args.add(StringUtils.hasText(agentTel) ? agentTel : null);
             args.add(StringUtils.hasText(agentMemo) ? agentMemo : null);
+            if (listingReady) {
+                args.add(listings.size());
+            }
         }
         args.add(visitDate);
         args.add(StringUtils.hasText(remark) ? remark : null);
 
-        jdbc().update(
-                "insert into member.estate_review (username, apt_seq, property_type, "
-                        + cols + "visit_date, remark)"
-                        + " values (?, ?, ?, " + vals + "cast(? as date), ?)"
-                        + " on conflict (username, apt_seq) do update set"
-                        + sets
-                        + "   visit_date    = excluded.visit_date,"
-                        + "   remark        = excluded.remark,"
-                        + "   update_at     = now()",
-                args.toArray());
+        String upsert = "insert into member.estate_review (username, apt_seq, property_type, "
+                + cols + "visit_date, remark)"
+                + " values (?, ?, ?, " + vals + "cast(? as date), ?)"
+                + " on conflict (username, apt_seq) do update set"
+                + sets
+                + "   visit_date    = excluded.visit_date,"
+                + "   remark        = excluded.remark,"
+                + "   update_at     = now()";
+        if (replaceListings) {
+            /*
+              기록과 매물을 <b>한 덩어리</b>로 쓴다. 매물은 기록을 가리키므로(FK) 기록을 먼저 쓰고,
+              지우고 다시 넣는 사이에 실패하면 매물 수 칸과 실제 매물이 어긋난다.
+            */
+            memberTx().executeWithoutResult(status -> {
+                jdbc().update(upsert, args.toArray());
+                replaceListingRows(username, aptSeq, listings);
+            });
+        } else {
+            jdbc().update(upsert, args.toArray());
+        }
         boolean kept = ensureFavorite(username, propertyType, aptSeq);
         int planDone = markPlanVisited(username, aptSeq, visitDate);
         Map<String, Object> saved = getReview(username, aptSeq);
@@ -1411,6 +1509,7 @@ public class MemberService {
             result.putAll(rows.get(0));
         }
         result.put("files", listReviewFiles(username, aptSeq));
+        attachListings(username, java.util.List.of(result), aptSeq);
         return result;
     }
 
@@ -1448,7 +1547,7 @@ public class MemberService {
                         + "   where x.username = v.username and x.apt_seq = v.apt_seq"
                         + "     and x.use_yn = 'y' and x.kind = 'VIDEO') as video_count,"
                 : " 0 as photo_count, 0 as video_count,";
-        return jdbc().queryForList(
+        List<Map<String, Object>> rows = jdbc().queryForList(
                 "select " + reviewColumns() + ","
                         + fileCounts
                         + "       coalesce(f.apt_nm, r.apt_nm, c.apt_nm) as apt_nm,"
@@ -1468,6 +1567,8 @@ public class MemberService {
                         + " order by v.update_at desc"
                         + " limit 200",
                 username);
+        attachListings(username, rows, null);
+        return rows;
     }
 
     /**
@@ -1491,7 +1592,7 @@ public class MemberService {
           호가·중개사는 **칸이 있을 때만** 읽는다(2026-12-16). 없는 칸을 적으면 목록 전체가
           오류라 임장 기록이 통째로 안 보인다 — 주차 칸과 같은 규칙이다.
         */
-        String asking = reviewAskingColumnsReady()
+        String asking = reviewAskingColumnsReady() && !reviewListingTableReady()
                 ? " v.asking_price, v.asking_pyeong, v.agent_nm, v.agent_tel, v.agent_memo,"
                 : "";
         return "v.apt_seq, v.property_type,"
@@ -1530,7 +1631,16 @@ public class MemberService {
      * <p>호가 칸이 없는 DB 에서는 빈 문자열이다(칸을 적으면 질의 전체가 오류다).
      */
     private String askingRefJoin() {
-        if (!reviewAskingColumnsReady()) return "";
+        // 매물 표가 생기면 예전 호가 칸은 읽지 않는다 — 견주기는 매물마다 한다(listingRows)
+        if (!reviewAskingColumnsReady() || reviewListingTableReady()) return "";
+        return askingRefJoinFor("v");
+    }
+
+    /**
+     * 호가 칸을 가진 별칭(`v` = 기록, `l` = 매물)으로 견주기 join 을 만든다.
+     * 매물 쪽에서 부를 때도 매매 종류는 기록(`v`)에서 읽는다 — 그래서 매물 질의도 `v` 를 함께 조인한다.
+     */
+    private String askingRefJoinFor(String a) {
         String ymd = "(x.deal_year * 10000 + x.deal_month * 100 + x.deal_day)";
         return "  left join lateral ("
                 + "       select count(*) as ref_count,"
@@ -1538,13 +1648,13 @@ public class MemberService {
                 + "              min(z.ymd) as ref_from, max(z.ymd) as ref_to"
                 + "         from (select x.deal_amount, " + ymd + " as ymd"
                 + "                 from estate.apt_trade x"
-                + "                where v.asking_price is not null"
-                + "                  and v.asking_pyeong is not null"
+                + "                where " + a + ".asking_price is not null"
+                + "                  and " + a + ".asking_pyeong is not null"
                 + "                  and v.property_type = 'apt'"
-                + "                  and x.sgg_cd = left(v.apt_seq, 5)"
-                + "                  and x.apt_seq = v.apt_seq"
+                + "                  and x.sgg_cd = left(" + a + ".apt_seq, 5)"
+                + "                  and x.apt_seq = " + a + ".apt_seq"
                 + "                  and x.cdeal_type is distinct from 'O'"
-                + "                  and round(x.exclu_use_ar / 3.3058 / 0.75) = v.asking_pyeong"
+                + "                  and round(x.exclu_use_ar / 3.3058 / 0.75) = " + a + ".asking_pyeong"
                 + "                  and " + ymd + " >= to_char(current_date - interval '"
                 + ASKING_REF_MONTHS + " months', 'YYYYMMDD')::int"
                 + "                order by " + ymd + " desc"
@@ -1554,15 +1664,176 @@ public class MemberService {
 
     /** {@link #askingRefJoin()} 이 붙었을 때 함께 읽는 칸. 날짜는 화면이 바로 쓰는 꼴로 낸다. */
     private String askingRefSelect() {
-        if (!reviewAskingColumnsReady()) return "";
+        if (!reviewAskingColumnsReady() || reviewListingTableReady()) return "";
+        return askingRefSelectFor("v");
+    }
+
+    private String askingRefSelectFor(String a) {
         return ", ar.ref_count as asking_ref_count,"
                 + " ar.ref_avg as asking_ref_avg,"
                 + " to_char(to_date(ar.ref_from::text, 'YYYYMMDD'), 'YYYY-MM-DD') as asking_ref_from,"
                 + " to_char(to_date(ar.ref_to::text, 'YYYYMMDD'), 'YYYY-MM-DD') as asking_ref_to,"
                 + " " + ASKING_REF_MONTHS + " as asking_ref_months,"
                 + " case when ar.ref_avg > 0"
-                + "      then round(((v.asking_price - ar.ref_avg) * 100.0 / ar.ref_avg)::numeric, 1)"
+                + "      then round(((" + a + ".asking_price - ar.ref_avg) * 100.0 / ar.ref_avg)::numeric, 1)"
                 + " end as asking_gap_pct";
+    }
+
+    /** 한 기록에 적을 수 있는 매물 수. 한 단지에서 하루에 보는 매물은 많아야 몇 개다. */
+    static final int LISTING_MAX = 10;
+
+    /** 매물 칸. 저장 · 조회가 같은 목록을 쓴다(칸을 늘릴 때 한 곳만 고친다). */
+    private static final String LISTING_COLUMNS =
+            "asking_price, asking_pyeong, dong, floor_info, agent_nm, agent_tel, agent_memo";
+
+    /**
+     * 화면이 보낸 매물 목록을 읽는다. 칸 이름은 예전 호가 칸과 같다(`asking_price` 등)
+     * — 그래서 값 검사도 같은 메서드를 쓴다. <b>아무것도 안 적은 매물은 건너뛴다</b>
+     * (화면에서 "매물 추가" 만 누르고 비워 둔 줄).
+     */
+    private List<Map<String, Object>> reviewListings(Map<String, Object> body) {
+        Object raw = body.get("listings");
+        if (raw == null) {
+            return List.of();
+        }
+        if (!(raw instanceof List<?> items)) {
+            throw new EstateController.BadRequestException("INVALID_LISTINGS", "매물은 목록으로 보냅니다.");
+        }
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Object item : items) {
+            if (!(item instanceof Map<?, ?> m)) {
+                throw new EstateController.BadRequestException("INVALID_LISTINGS", "매물은 목록으로 보냅니다.");
+            }
+            @SuppressWarnings("unchecked")
+            Map<String, Object> one = (Map<String, Object>) m;
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("asking_price", reviewAskingPrice(one));
+            row.put("asking_pyeong", reviewAskingPyeong(one));
+            row.put("dong", blankToNull(reviewText(one, "dong", 20, "DONG_TOO_LONG")));
+            row.put("floor_info", blankToNull(reviewText(one, "floor_info", 20, "FLOOR_TOO_LONG")));
+            row.put("agent_nm", blankToNull(reviewText(one, "agent_nm", 60, "AGENT_NM_TOO_LONG")));
+            row.put("agent_tel", blankToNull(reviewText(one, "agent_tel", 30, "AGENT_TEL_TOO_LONG")));
+            row.put("agent_memo", blankToNull(reviewText(one, "agent_memo", 300, "AGENT_MEMO_TOO_LONG")));
+            if (row.values().stream().anyMatch(java.util.Objects::nonNull)) {
+                out.add(row);
+            }
+        }
+        if (out.size() > LISTING_MAX) {
+            throw new EstateController.BadRequestException(
+                    "TOO_MANY_LISTINGS", "매물은 한 단지에 " + LISTING_MAX + "개까지 적습니다.");
+        }
+        return out;
+    }
+
+    private static String blankToNull(String text) {
+        return StringUtils.hasText(text) ? text : null;
+    }
+
+    /** 이 기록의 매물을 통째로 바꾼다. 적은 순서를 그대로 `sort_no` 로 둔다. */
+    private void replaceListingRows(String username, String aptSeq, List<Map<String, Object>> listings) {
+        jdbc().update("delete from member.estate_review_listing where username = ? and apt_seq = ?",
+                username, aptSeq);
+        int order = 0;
+        for (Map<String, Object> row : listings) {
+            jdbc().update(
+                    "insert into member.estate_review_listing (username, apt_seq, sort_no, "
+                            + LISTING_COLUMNS + ") values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    username, aptSeq, order++,
+                    row.get("asking_price"), row.get("asking_pyeong"), row.get("dong"),
+                    row.get("floor_info"), row.get("agent_nm"), row.get("agent_tel"), row.get("agent_memo"));
+        }
+    }
+
+    private int countListings(String username, String aptSeq) {
+        Integer n = jdbc().queryForObject(
+                "select count(*) from member.estate_review_listing where username = ? and apt_seq = ?",
+                Integer.class, username, aptSeq);
+        return n == null ? 0 : n;
+    }
+
+    private org.springframework.transaction.support.TransactionTemplate memberTx() {
+        if (memberTx == null) {
+            memberTx = new org.springframework.transaction.support.TransactionTemplate(
+                    new org.springframework.jdbc.datasource.DataSourceTransactionManager(
+                            java.util.Objects.requireNonNull(jdbc().getDataSource())));
+        }
+        return memberTx;
+    }
+
+    /**
+     * 기록마다 <b>`listings`(매물 목록)와 `listing_max`</b> 를 붙인다(2026-12-17).
+     *
+     * <p>화면은 <b>이 목록만</b> 읽는다. 매물 표가 없으면 예전 호가 칸을 매물 한 개로 꾸며
+     * 넣는다(`listing_id` 는 null) — 그래야 카드 · 비교 창 · 보고서가 두 가지 꼴을 따로 다루지 않는다.
+     * 표가 있으면 한 질의로 그 사람의 매물을 모두 읽어(실거래 견주기 포함) 단지 키로 나눠 붙인다.
+     *
+     * @param onlyAptSeq 한 단지만 읽을 때(상세). null 이면 그 사람의 매물 전부
+     */
+    private void attachListings(String username, List<Map<String, Object>> rows, String onlyAptSeq) {
+        boolean askingReady = reviewAskingColumnsReady();
+        boolean listingReady = askingReady && reviewListingTableReady();
+        int max = listingReady ? LISTING_MAX : (askingReady ? 1 : 0);
+        if (!listingReady) {
+            for (Map<String, Object> row : rows) {
+                row.put("listing_max", max);
+                row.put("listings", legacyListing(row));
+            }
+            return;
+        }
+        Map<String, List<Map<String, Object>>> byApt = new LinkedHashMap<>();
+        if (rows.stream().anyMatch(r -> Boolean.TRUE.equals(r.get("saved")))) {
+            List<Object> args = new ArrayList<>();
+            args.add(username);
+            String filter = "";
+            if (onlyAptSeq != null) {
+                filter = " and l.apt_seq = ?";
+                args.add(onlyAptSeq);
+            }
+            List<Map<String, Object>> found = jdbc().queryForList(
+                    "select l.listing_id, l.apt_seq, l.asking_price, l.asking_pyeong, l.dong, l.floor_info,"
+                            + " l.agent_nm, l.agent_tel, l.agent_memo"
+                            + askingRefSelectFor("l")
+                            + "  from member.estate_review_listing l"
+                            + "  join member.estate_review v"
+                            + "    on v.username = l.username and v.apt_seq = l.apt_seq"
+                            + askingRefJoinFor("l")
+                            + " where l.username = ?" + filter
+                            + " order by l.apt_seq, l.sort_no, l.listing_id",
+                    args.toArray());
+            for (Map<String, Object> one : found) {
+                String key = String.valueOf(one.remove("apt_seq"));
+                byApt.computeIfAbsent(key, k -> new ArrayList<>()).add(one);
+            }
+        }
+        for (Map<String, Object> row : rows) {
+            row.put("listing_max", max);
+            row.put("listings", byApt.getOrDefault(String.valueOf(row.get("apt_seq")), List.of()));
+        }
+    }
+
+    /** 매물 표가 없을 때 예전 호가 칸을 매물 한 개로 꾸민다. 아무것도 없으면 빈 목록이다. */
+    private static List<Map<String, Object>> legacyListing(Map<String, Object> row) {
+        Map<String, Object> one = new LinkedHashMap<>();
+        one.put("listing_id", null);
+        for (String key : List.of("asking_price", "asking_pyeong")) {
+            one.put(key, row.get(key));
+        }
+        one.put("dong", null);
+        one.put("floor_info", null);
+        for (String key : List.of("agent_nm", "agent_tel", "agent_memo")) {
+            Object v = row.get(key);
+            one.put(key, v == null || String.valueOf(v).isBlank() ? null : v);
+        }
+        boolean any = one.values().stream().anyMatch(java.util.Objects::nonNull);
+        if (!any) {
+            return List.of();
+        }
+        for (Map.Entry<String, Object> e : row.entrySet()) {
+            if (e.getKey().startsWith("asking_ref_") || "asking_gap_pct".equals(e.getKey())) {
+                one.put(e.getKey(), e.getValue());
+            }
+        }
+        return List.of(one);
     }
 
     /** 호가 상한. 1조(만원 단위로 1억)다 — 자릿수를 잘못 넣은 값을 걸러 낸다. */
