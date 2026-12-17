@@ -7,8 +7,14 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 /**
@@ -34,6 +40,8 @@ import org.springframework.stereotype.Service;
 @Service
 public class RouteService {
 
+    private static final Logger log = LoggerFactory.getLogger(RouteService.class);
+
     static final int MAX_STOPS = 10;
     static final int USER_DAILY_LEGS = 200;
     /** 출발지 찾기는 글자를 칠 때마다가 아니라 "찾기" 를 누를 때만 부른다. 한 사람 하루 상한. */
@@ -45,15 +53,349 @@ public class RouteService {
     private static final int PATH_MAX_POINTS = 300;
     private static final ZoneId SEOUL = ZoneId.of("Asia/Seoul");
 
+    /**
+     * 대중교통(2026-12-17). 공공데이터포털 개발계정이 하루 1,000건이라 서버 전체 900건에서 멈춘다
+     * (나머지는 손으로 확인할 몫). 한 사람은 50건 — 미리 담아 둔 값은 세지 않는다.
+     */
+    static final int TRANSIT_DAILY_TOTAL = 900;
+    static final int TRANSIT_USER_DAILY = 50;
+    /** 서울시 서비스라 수도권만 묻는다 — 밖이면 묻지 않고 화면이 카카오맵 · 네이버지도로 넘긴다. */
+    static final double[] TRANSIT_AREA = {126.3, 36.85, 127.9, 38.3};
+    private static final int TRANSIT_PATHS = 3;
+    /** 이보다 가까우면 서울시에 묻지 않는다 — 걸어서 갈 거리이고, 너무 가까우면 원천이 "시스템 오류"(코드 1)로 답한다. */
+    static final double TRANSIT_MIN_M = 700;
+    /** 같은 길을 가는 다른 노선은 이만큼까지만 적는다. */
+    private static final int TRANSIT_ALSO_MAX = 4;
+    static final int BUS_LINE_DAILY = 900;
+    /**
+     * 카카오 대중교통(2026-12-17). 무료가 하루 1,000건이라 서버 전체 900건에서 멈추고 서울시로 넘긴다.
+     * 월렛을 연결하지 않았으니 넘어도 요금은 나가지 않지만 그날은 카카오가 막는다.
+     */
+    static final int KAKAO_TRANSIT_DAILY = 900;
+    /**
+     * 이보다 멀면 {@code far:true} 를 붙인다(2026-12-17). 카카오 대중교통에는 KTX · 고속버스가 없다 —
+     * 서울역 → 부산역은 "결과 없음", 서울역 → 대전역은 시외버스를 세 번 갈아타는 174분짜리 길만 왔다.
+     * 화면은 그때 카카오맵 · 네이버지도 버튼을 남겨 기차 · 고속버스 길을 보게 한다.
+     */
+    static final double TRANSIT_FAR_M = 60_000;
+    private static final long BUS_LINE_TTL_MS = 24 * 60 * 60 * 1000L;
+    private static final long BUS_LINE_RETRY_MS = 10 * 60 * 1000L;
+
     private final TmapClient tmap;
+    private final SeoulTransitClient transit;
+    private final KakaoTransitClient kakao;
+    private final TransitShapes shapes;
+    private final AtomicInteger kakaoTotal = new AtomicInteger();
+    /** 키가 막혔거나(401 · 403) 한도를 넘었으면 그때까지 카카오에 묻지 않고 서울시로 간다. */
+    private volatile long kakaoBlockedUntil = 0;
+    /** 버스 노선 전체 길(서울시 노선정보조회). 노선은 잘 바뀌지 않아 하루 담아 둔다. */
+    private final Map<String, CachedLine> busLines = new ConcurrentHashMap<>();
+    private final AtomicInteger busLineTotal = new AtomicInteger();
+    /** 노선정보조회 활용신청 전이면(401) 한 시간 동안 다시 묻지 않는다. */
+    private volatile long busLineBlockedUntil = 0;
+    private final ExecutorService shapeExecutor = Executors.newFixedThreadPool(4, runnable -> {
+        Thread thread = new Thread(runnable, "transit-shape");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final Map<String, CachedTransit> transitCache = new ConcurrentHashMap<>();
+    private final Map<String, AtomicInteger> transitUsage = new ConcurrentHashMap<>();
+    private final AtomicInteger transitTotal = new AtomicInteger();
     private final Map<String, Cached> cache = new ConcurrentHashMap<>();
     private final Map<String, AtomicInteger> usage = new ConcurrentHashMap<>();
     private final Map<String, AtomicInteger> searchUsage = new ConcurrentHashMap<>();
     private final Map<String, CachedPlaces> placeCache = new ConcurrentHashMap<>();
     private volatile LocalDate usageDay = LocalDate.now(SEOUL);
 
-    public RouteService(TmapClient tmap) {
+    public RouteService(TmapClient tmap, SeoulTransitClient transit, KakaoTransitClient kakao, TransitShapes shapes) {
+        this.kakao = kakao;
+        this.shapes = shapes;
         this.tmap = tmap;
+        this.transit = transit;
+    }
+
+    /** 화면에 내보낼 모양 그대로 담는다(실제 길까지 붙인 뒤) — 다시 꺼낼 때 모양을 또 구하지 않는다. */
+    private record CachedTransit(long at, String provider, List<Map<String, Object>> paths) {}
+
+    /**
+     * 대중교통 경로(2026-12-17). 실패도 대부분 <b>200 + {@code ok:false} + 이유</b>로 답한다 —
+     * 화면은 그 이유를 적고 카카오맵 · 네이버지도로 넘기는 버튼을 보여 주면 되기 때문이다.
+     * 로그인 · 좌표 오류만 4xx 다.
+     *
+     * <p><b>카카오(전국)를 먼저 묻고</b>, 키가 막혔거나 오늘 한도를 넘었거나 응답이 없을 때만 서울시(수도권)로
+     * 넘어간다(2026-12-17). 카카오가 "결과 없음" 이라고 하면 서울시에 다시 묻지 않는다 — 카카오가 서울시
+     * 자료까지 가지고 있다. {@code provider} 가 어느 쪽 답인지 알린다({@code KAKAO} · {@code SEOUL}).
+     *
+     * <p>응답: {@code {provider, ok, reason, message, paths: [{time_min, transfers, fare,
+     * rides: [{kind, route_nm, also, from_name, from_lon, from_lat, to_name, to_lon, to_lat, shape, shape_source}]}]}}.
+     * {@code fare}(원)는 카카오 답에만 있다.
+     * 원천의 거리(distance)는 담지 않는다 — 서울역 → 판교가 4,176 으로 와 총거리로 믿을 수 없다(2026-12-17 실측).
+     * 걷는 구간은 담지 않는다 — 출발 → 첫 승차, 하차 → 다음 승차, 마지막 하차 → 도착을 화면이 잇는다.
+     */
+    public Map<String, Object> transit(String username, Map<String, Object> from, Map<String, Object> to) {
+        double[] a = point(from);
+        double[] b = point(to);
+        Map<String, Object> result = new LinkedHashMap<>();
+        boolean kakaoOn = kakao.isConfigured();
+        boolean seoulOn = transit.isConfigured();
+        result.put("provider", kakaoOn ? "KAKAO" : "SEOUL");
+        result.put("paths", List.of());
+        if (!kakaoOn && !seoulOn) {
+            return fail(result, "NOT_CONFIGURED", "대중교통 키가 아직 없어 우리 지도에는 그리지 못합니다.");
+        }
+        boolean inArea = inTransitArea(a) && inTransitArea(b);
+        if (!kakaoOn && !inArea) {
+            return fail(result, "OUT_OF_AREA", "대중교통 길은 수도권만 그려 드립니다.");
+        }
+        double straight = meters(a, b);
+        boolean far = straight > TRANSIT_FAR_M;
+        result.put("far", far);
+        if (straight < TRANSIT_MIN_M) {
+            return fail(result, "TOO_CLOSE", "약 " + Math.round(straight / 10) * 10 + "m 로 걸어서 갈 수 있는 거리입니다.");
+        }
+        String key = round(a[0]) + "," + round(a[1]) + ">" + round(b[0]) + "," + round(b[1]);
+        long now = System.currentTimeMillis();
+        CachedTransit hit = transitCache.get(key);
+        if (hit != null && now - hit.at() < CACHE_TTL_MS) {
+            return answer(result, hit.provider(), hit.paths(), far);
+        }
+        rollDay();
+        if (transitUsage.computeIfAbsent(username, k -> new AtomicInteger()).incrementAndGet() > TRANSIT_USER_DAILY) {
+            return fail(result, "USER_LIMIT", "오늘 대중교통 길찾기를 많이 쓰셨습니다. 내일 다시 찾을 수 있습니다.");
+        }
+        String provider = null;
+        List<Map<String, Object>> paths = null;
+        SeoulTransitClient.TransitException kakaoFailed = null;
+        // ① 카카오(전국) — 막혀 있지 않고 오늘 한도가 남았을 때
+        if (kakaoOn && now >= kakaoBlockedUntil && kakaoTotal.incrementAndGet() <= KAKAO_TRANSIT_DAILY) {
+            try {
+                paths = kakao.route(a[0], a[1], b[0], b[1], TRANSIT_PATHS);
+                provider = "KAKAO";
+            } catch (SeoulTransitClient.TransitException e) {
+                kakaoFailed = e;
+                if ("KEY_REJECTED".equals(e.code())) {
+                    if (now >= kakaoBlockedUntil) log.warn("카카오 대중교통 키가 막혀 10분 동안 서울시로 묻습니다.");
+                    kakaoBlockedUntil = now + 10 * 60 * 1000L;
+                } else if ("QUOTA_EXCEEDED".equals(e.code())) {
+                    kakaoTotal.set(KAKAO_TRANSIT_DAILY + 1); // 날이 바뀌면 rollDay 가 되살린다
+                }
+            }
+        }
+        // ② 서울시(수도권) — 카카오를 쓸 수 없을 때만
+        if (paths == null) {
+            if (!seoulOn || !inArea) {
+                if (kakaoFailed != null) {
+                    return fail(result, kakaoFailed.code(), "지금은 대중교통 길을 그리지 못합니다. 카카오맵 · 네이버지도에서 확인해 주세요.");
+                }
+                return fail(result, "DAILY_LIMIT", "오늘 대중교통 길찾기 한도를 다 썼습니다. 카카오맵 · 네이버지도에서 확인해 주세요.");
+            }
+            if (transitTotal.incrementAndGet() > TRANSIT_DAILY_TOTAL) {
+                return fail(result, "DAILY_LIMIT", "오늘 대중교통 길찾기 한도를 다 썼습니다.");
+            }
+            List<SeoulTransitClient.Path> raw;
+            try {
+                raw = transit.route(a[0], a[1], b[0], b[1]);
+            } catch (SeoulTransitClient.TransitException e) {
+                return fail(result, e.code(), e.getMessage());
+            }
+            paths = buildTransitPaths(raw, TRANSIT_PATHS);
+            attachShapes(username, paths);
+            provider = "SEOUL";
+        }
+        if (transitCache.size() >= CACHE_MAX) transitCache.clear();
+        transitCache.put(key, new CachedTransit(now, provider, paths));
+        return answer(result, provider, paths, far);
+    }
+
+    private static Map<String, Object> answer(
+            Map<String, Object> result, String provider, List<Map<String, Object>> paths, boolean far) {
+        result.put("provider", provider);
+        if (paths.isEmpty()) {
+            return fail(result, "NO_RESULT", far
+                    ? "기차 · 고속버스를 타야 하는 먼 거리는 우리 지도에 그리지 못합니다."
+                    : "KAKAO".equals(provider)
+                    ? "이 구간의 대중교통 길을 찾지 못했습니다."
+                    : "서울시 정보로는 이 구간의 대중교통 길을 찾지 못했습니다.");
+        }
+        result.put("ok", true);
+        result.put("reason", "OK");
+        result.put("message", "");
+        result.put("paths", paths);
+        return result;
+    }
+
+    /**
+     * 빠른 순서로 고르되 <b>같은 정류장에서 타고 같은 정류장에서 내리는 경로는 하나로 묶는다</b>.
+     * 서울역 → 판교는 17개 중 앞의 셋이 버스 번호만 다른 같은 길이었다(2026-12-17 실측) — 묶지
+     * 않으면 목록이 같은 줄 세 개가 된다. 묶인 다른 노선은 그 구간의 {@code also} 에 적는다.
+     */
+    static List<Map<String, Object>> buildTransitPaths(List<SeoulTransitClient.Path> paths, int limit) {
+        List<SeoulTransitClient.Path> sorted = new ArrayList<>(paths);
+        sorted.sort((x, y) -> Integer.compare(x.timeMin(), y.timeMin()));
+        Map<String, Map<String, Object>> bySignature = new LinkedHashMap<>();
+        for (SeoulTransitClient.Path path : sorted) {
+            if (path.rides().isEmpty()) continue;
+            StringBuilder signature = new StringBuilder();
+            for (SeoulTransitClient.Ride ride : path.rides()) {
+                signature.append(ride.kind()).append('|').append(ride.fromName()).append('|').append(ride.toName()).append(';');
+            }
+            Map<String, Object> found = bySignature.get(signature.toString());
+            if (found != null) {
+                @SuppressWarnings("unchecked")
+                List<Map<String, Object>> rides = (List<Map<String, Object>>) found.get("rides");
+                for (int i = 0; i < rides.size(); i++) {
+                    String name = path.rides().get(i).routeNm();
+                    @SuppressWarnings("unchecked")
+                    List<String> also = (List<String>) rides.get(i).get("also");
+                    if (name != null && !name.isBlank() && !name.equals(rides.get(i).get("route_nm"))
+                            && !also.contains(name) && also.size() < TRANSIT_ALSO_MAX) {
+                        also.add(name);
+                    }
+                }
+                continue;
+            }
+            if (bySignature.size() >= limit) continue;
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("time_min", path.timeMin());
+            item.put("transfers", Math.max(0, path.rides().size() - 1));
+            List<Map<String, Object>> rides = new ArrayList<>();
+            for (SeoulTransitClient.Ride ride : path.rides()) {
+                Map<String, Object> r = new LinkedHashMap<>();
+                r.put("kind", ride.kind());
+                r.put("route_nm", ride.routeNm());
+                r.put("route_id", ride.routeId());
+                r.put("also", new ArrayList<String>());
+                r.put("from_name", ride.fromName());
+                r.put("from_lon", ride.fromLon());
+                r.put("from_lat", ride.fromLat());
+                r.put("to_name", ride.toName());
+                r.put("to_lon", ride.toLon());
+                r.put("to_lat", ride.toLat());
+                rides.add(r);
+            }
+            item.put("rides", rides);
+            bySignature.put(signature.toString(), item);
+        }
+        return new ArrayList<>(bySignature.values());
+    }
+
+    /**
+     * 탄 구간마다 실제 모양({@code shape}, {@code [[경도, 위도], ...]})과 출처({@code shape_source})를
+     * 붙인다(2026-12-17). {@code rail} 은 지하철 선로(OpenStreetMap), {@code bus_route} 는 서울시 버스
+     * 노선 길, {@code road} 는 노선 길이 없어 TMAP 차 길로 어림한 것이다. 못 찾으면 둘 다 없고 화면이
+     * 곧은 선으로 잇는다. 같은 구간이 여러 경로에 나오면 한 번만 구하고, 구간들은 동시에 구한다.
+     */
+    private void attachShapes(String username, List<Map<String, Object>> paths) {
+        Map<String, CompletableFuture<Shaped>> memo = new LinkedHashMap<>();
+        List<Map<String, Object>> all = new ArrayList<>();
+        List<CompletableFuture<Shaped>> futures = new ArrayList<>();
+        for (Map<String, Object> path : paths) {
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> rides = (List<Map<String, Object>>) path.get("rides");
+            for (Map<String, Object> ride : rides) {
+                String kind = String.valueOf(ride.get("kind"));
+                String routeId = String.valueOf(ride.get("route_id"));
+                String routeNm = String.valueOf(ride.get("route_nm"));
+                double[] from = {((Number) ride.get("from_lon")).doubleValue(), ((Number) ride.get("from_lat")).doubleValue()};
+                double[] to = {((Number) ride.get("to_lon")).doubleValue(), ((Number) ride.get("to_lat")).doubleValue()};
+                String key = kind + "|" + routeId + "|" + routeNm + "|" + round(from[0]) + "," + round(from[1])
+                        + ">" + round(to[0]) + "," + round(to[1]);
+                CompletableFuture<Shaped> future = memo.computeIfAbsent(key, k -> CompletableFuture.supplyAsync(
+                        () -> shapeOf(username, kind, routeId, routeNm, from, to), shapeExecutor));
+                all.add(ride);
+                futures.add(future);
+            }
+        }
+        for (int i = 0; i < all.size(); i++) {
+            Shaped shaped;
+            try {
+                shaped = futures.get(i).get(8, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                shaped = null;
+            }
+            if (shaped != null && shaped.points() != null && shaped.points().size() >= 2) {
+                all.get(i).put("shape", thin(shaped.points()));
+                all.get(i).put("shape_source", shaped.source());
+            }
+        }
+    }
+
+    private Shaped shapeOf(String username, String kind, String routeId, String routeNm, double[] from, double[] to) {
+        try {
+            if ("subway".equals(kind)) {
+                List<double[]> rail = shapes.subway(routeNm, from, to);
+                return rail == null ? null : new Shaped(rail, "rail");
+            }
+            List<double[]> line = busLine(routeId);
+            if (line != null && !line.isEmpty()) {
+                List<double[]> cut = TransitShapes.cutAlong(line, from, to, TransitShapes.BUS_SNAP_M);
+                if (cut != null) return new Shaped(cut, "bus_route");
+            }
+            if (tmap.isConfigured()) {
+                TmapClient.Leg leg = leg(username, "car", from, to);
+                if (leg.path() != null && leg.path().size() >= 2) {
+                    List<double[]> road = new ArrayList<>();
+                    road.add(from);
+                    road.addAll(leg.path());
+                    road.add(to);
+                    return new Shaped(road, "road");
+                }
+            }
+        } catch (RuntimeException e) {
+            log.debug("탄 구간 모양을 못 구함: {}", e.getClass().getSimpleName());
+        }
+        return null;
+    }
+
+    /** 버스 노선 전체 길 — 하루 담아 두고, 활용신청 전(401)이면 한 시간 쉬며, 하루 상한을 센다. */
+    private List<double[]> busLine(String routeId) {
+        if (routeId == null || routeId.isBlank() || "null".equals(routeId) || !transit.isConfigured()) return null;
+        long now = System.currentTimeMillis();
+        CachedLine hit = busLines.get(routeId);
+        if (hit != null && now < hit.until()) return hit.line();
+        if (now < busLineBlockedUntil) return null;
+        rollDay();
+        if (busLineTotal.incrementAndGet() > BUS_LINE_DAILY) return null;
+        try {
+            List<double[]> line = transit.busRoutePath(routeId);
+            if (busLines.size() >= CACHE_MAX) busLines.clear();
+            busLines.put(routeId, new CachedLine(now + BUS_LINE_TTL_MS, line));
+            return line;
+        } catch (SeoulTransitClient.TransitException e) {
+            if ("KEY_REJECTED".equals(e.code())) {
+                if (now >= busLineBlockedUntil) log.info("서울 버스 노선정보조회 활용신청 전이라 버스 길은 차 길로 어림합니다.");
+                busLineBlockedUntil = now + 60 * 60 * 1000L;
+            } else {
+                busLines.put(routeId, new CachedLine(now + BUS_LINE_RETRY_MS, List.of()));
+            }
+            return null;
+        }
+    }
+
+    private record Shaped(List<double[]> points, String source) {}
+
+    private record CachedLine(long until, List<double[]> line) {}
+
+    /** 두 점 사이 지구 거리(m). */
+    static double meters(double[] a, double[] b) {
+        double lat1 = Math.toRadians(a[1]);
+        double lat2 = Math.toRadians(b[1]);
+        double dLat = lat2 - lat1;
+        double dLon = Math.toRadians(b[0] - a[0]);
+        double h = Math.sin(dLat / 2) * Math.sin(dLat / 2)
+                + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+        return 6371008.8 * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+    }
+
+    private static Map<String, Object> fail(Map<String, Object> result, String reason, String message) {
+        result.put("ok", false);
+        result.put("reason", reason);
+        result.put("message", message);
+        return result;
+    }
+
+    static boolean inTransitArea(double[] p) {
+        return p[0] >= TRANSIT_AREA[0] && p[1] >= TRANSIT_AREA[1] && p[0] <= TRANSIT_AREA[2] && p[1] <= TRANSIT_AREA[3];
     }
 
     private record Cached(long at, TmapClient.Leg leg) {}
@@ -170,6 +512,11 @@ public class RouteService {
         result.put("message", ready
                 ? "걷기 · 차 길찾기를 쓸 수 있습니다."
                 : "길찾기 키가 없어 직선거리로 보여 줍니다.");
+        // 대중교통은 따로 본다 — 키가 없어도 화면은 카카오맵 · 네이버지도로 넘기는 버튼을 쓴다
+        result.put("transit_ready", kakao.isConfigured() || transit.isConfigured());
+        result.put("transit_provider", kakao.isConfigured() ? "KAKAO" : "SEOUL");
+        // 카카오가 있으면 전국, 서울시만 있으면 수도권
+        result.put("transit_nationwide", kakao.isConfigured());
         return result;
     }
 
@@ -261,6 +608,10 @@ public class RouteService {
         if (!today.equals(usageDay)) {
             usage.clear();
             searchUsage.clear();
+            transitUsage.clear();
+            transitTotal.set(0);
+            kakaoTotal.set(0);
+            busLineTotal.set(0);
             usageDay = today;
         }
     }

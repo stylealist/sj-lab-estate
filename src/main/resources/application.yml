@@ -62,6 +62,16 @@ estate:
     poi-url: ${TMAP_POI_URL:https://apis.openapi.sk.com/tmap/pois?version=1&format=json}
     # 지도에서 고른 점의 이름 · 주소(리버스 지오코딩). 주소가 없는 곳(바다 등)은 400 이다
     reverse-url: ${TMAP_REVERSE_URL:https://apis.openapi.sk.com/tmap/geo/reversegeocoding?version=1&format=json}
+  transit:
+    # 대중교통 길찾기(2026-12-17). 공공데이터포털 "서울특별시_대중교통환승경로 조회 서비스" 키
+    # (포털 계정 키 — 활용신청을 해야 통한다). 무료 · 하루 1,000건, 수도권만.
+    # **저장소가 public 이라 키는 환경변수로만 받는다.** 없으면 화면이 카카오맵 · 네이버지도로 넘긴다.
+    service-key: ${SEOUL_TRANSIT_SERVICE_KEY:}
+    url: ${SEOUL_TRANSIT_URL:http://ws.bus.go.kr/api/rest/pathinfo/getPathInfoByBusNSub}
+    # 카카오맵 "대중교통 경로 조회"(2026-12-17) — 전국 · 무료 하루 1,000건. 있으면 이것을 먼저 쓰고
+    # 안 되면 위 서울시로 넘어간다. 따로 주지 않으면 카카오톡 알림 키(KAKAO_REST_API_KEY)를 쓴다 —
+    # 그 앱에서 카카오맵을 켜 두어야 한다(안 켜면 403 "disabled OPEN_MAP_AND_LOCAL").
+    kakao-rest-api-key: ${KAKAO_MAP_REST_API_KEY:${KAKAO_REST_API_KEY:}}
 
 mybatis:
   mapper-locations: classpath:mapper/*.xml

@@ -62,6 +62,24 @@ public class RouteController {
     }
 
     /**
+     * 대중교통 경로(2026-12-17) — 본문 {@code {"from": {"lon", "lat"}, "to": {"lon", "lat"}}}.
+     * 수도권 밖 · 키 없음 · 결과 없음은 200 + {@code ok:false} 로 답한다(화면이 다른 지도로 넘긴다).
+     */
+    @PostMapping("/transit")
+    @SuppressWarnings("unchecked")
+    public Map<String, Object> transit(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String auth,
+            @RequestBody Map<String, Object> body) {
+        String username = authClient.requireUsername(auth);
+        Object from = body == null ? null : body.get("from");
+        Object to = body == null ? null : body.get("to");
+        if (!(from instanceof Map<?, ?>) || !(to instanceof Map<?, ?>)) {
+            throw new EstateController.BadRequestException("MISSING_PARAMETER", "from · to 는 필수입니다.");
+        }
+        return routeService.transit(username, (Map<String, Object>) from, (Map<String, Object>) to);
+    }
+
+    /**
      * 본문: {@code {"mode": "walk"|"car", "stops": [{"lon": .., "lat": ..}, ...]}} — 돌 순서대로.
      */
     @PostMapping
