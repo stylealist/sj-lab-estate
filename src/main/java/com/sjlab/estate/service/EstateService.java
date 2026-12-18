@@ -362,6 +362,35 @@ public class EstateService {
         worker.setDaemon(true);
         worker.start();
     }
+    /**
+     * 첫 화면 부근의 핀 조회를 기동 직후 한 번 돌려 둔다(2026-12-18 사용자 지적: "처음 들어가면
+     * 핀이 뜨는 데 3~4초가 걸린다").
+     *
+     * <p>핀 캐시 키는 화면 크기에 따라 달라 <b>같은 키를 맞출 수는 없다.</b> 대신 그 지역 거래 표를
+     * DB 가 한 번 읽어 두게 한다 — 실측: 처음 건드리는 지역 1.4~1.7초 → 한 번 읽은 뒤 옆 상자 0.35초.
+     *
+     * <p><b>지역 예열과 따로, 자기 스레드에서</b> 돈다(색인 예열과 같은 까닭). 지역 목록 예열 뒤에
+     * 두었더니 그것이 27초를 먹어 기동 35초 뒤에야 준비됐다.
+     */
+    @EventListener(ApplicationReadyEvent.class)
+    public void warmUpFirstScreenPins() {
+        Thread worker = new Thread(() -> {
+            try {
+                int[] period = defaultPeriod();
+                long started = System.currentTimeMillis();
+                getMapComplexPins(DEFAULT_PIN_WARM_BBOX[0], DEFAULT_PIN_WARM_BBOX[1],
+                        DEFAULT_PIN_WARM_BBOX[2], DEFAULT_PIN_WARM_BBOX[3],
+                        period == null ? null : period[0], period == null ? null : period[1],
+                        DEFAULT_PIN_LIMIT, java.util.List.of(), false);
+                log.info("기본 지역 핀 예열 완료: ({}ms)", System.currentTimeMillis() - started);
+            } catch (Exception e) {
+                log.info("기본 지역 핀 예열 건너뜀: {}", e.getClass().getSimpleName());
+            }
+        }, "estate-pin-warmup");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
     @EventListener(ApplicationReadyEvent.class)
     public void warmUpRegions() {
         Thread worker = new Thread(() -> {
@@ -528,6 +557,15 @@ public class EstateService {
     private static final String DEFAULT_SGG_CD = "11680";
 
     private static final int DEFAULT_COMPLEX_LIMIT = 200;
+    /**
+     * 핀 예열 상자(EPSG:3857) — 화면 기본 위치(강남구 127.047, 37.5172) 둘레 가로 30km · 세로 16km.
+     * 1920px 화면이 여유(25%)를 붙여 묻는 넓이가 28×13km 다. 더 크게 잡으면 DB 를 오래 붙잡는다
+     * (DB 가 막 올라온 직후 40×24km 로 54초였다 — 그동안 다른 예열이 함께 느려진다).
+     * 화면 기본 위치(`EstateMap.js` 의 View center)를 바꾸면 여기도 고칠 것.
+     */
+    private static final double[] DEFAULT_PIN_WARM_BBOX = {14128000, 4503000, 14158000, 4519000};
+    /** 화면이 핀을 부를 때 쓰는 상한(`EstateMap.js` 의 PIN_LIMIT)과 같게 둔다. */
+    private static final int DEFAULT_PIN_LIMIT = 300;
 
     private static final long SGG_LIST_TTL_MS = 6L * 60 * 60 * 1000;
 
