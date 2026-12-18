@@ -64,14 +64,14 @@ public class EstateController {
     @GetMapping("/{propertyType}/meta")
     public Map<String, Object> meta(@PathVariable String propertyType) {
         checkPropertyType(propertyType);
-        return estateService.getMeta();
+        return estateService.getMeta(propertyType);
     }
 
     /** 시군구 목록. 항목마다 시도 코드·이름이 함께 있어 화면이 시도 목록도 이 응답으로 만든다. */
     @GetMapping("/{propertyType}/regions")
     public Map<String, Object> regions(@PathVariable String propertyType) {
         checkPropertyType(propertyType);
-        return items(estateService.getRegions());
+        return items(estateService.getRegions(propertyType));
     }
 
     /** 그 시군구의 읍면동 목록. 시군구를 고른 뒤 다음 단계를 그릴 때 부른다. */
@@ -83,7 +83,7 @@ public class EstateController {
         if (sggCd == null || sggCd.isBlank()) {
             throw new BadRequestException("MISSING_PARAMETER", "sggCd 는 필수입니다(숫자 5자리).");
         }
-        return items(estateService.getEmdList(sggCd));
+        return items(estateService.getEmdList(propertyType, sggCd));
     }
 
     @GetMapping("/{propertyType}/trade/monthly")
@@ -98,7 +98,7 @@ public class EstateController {
         checkUmdNm(sggCd, umdNm);
         checkYm(fromYm, "fromYm");
         checkYm(toYm, "toYm");
-        return items(estateService.getTradeMonthly(sggCd, umdNm, fromYm, toYm));
+        return items(estateService.getTradeMonthly(propertyType, sggCd, umdNm, fromYm, toYm));
     }
 
     @GetMapping("/{propertyType}/rent/monthly")
@@ -113,7 +113,7 @@ public class EstateController {
         checkUmdNm(sggCd, umdNm);
         checkYm(fromYm, "fromYm");
         checkYm(toYm, "toYm");
-        return items(estateService.getRentMonthly(sggCd, umdNm, fromYm, toYm));
+        return items(estateService.getRentMonthly(propertyType, sggCd, umdNm, fromYm, toYm));
     }
 
     @GetMapping("/{propertyType}/trade")
@@ -134,7 +134,7 @@ public class EstateController {
             throw new BadRequestException("INVALID_PARAMETER", "aptNm 은 100자 이하여야 합니다.");
         }
         int size = clamp(limit, EstateService.LIST_LIMIT_DEFAULT, 1, EstateService.LIST_LIMIT_MAX, "limit");
-        return items(estateService.getTrades(sggCd, umdNm, fromYm, toYm, aptNm, size));
+        return items(estateService.getTrades(propertyType, sggCd, umdNm, fromYm, toYm, aptNm, size));
     }
 
     /**
@@ -167,13 +167,13 @@ public class EstateController {
             if (sggCd == null || sggCd.isBlank()) {
                 throw new BadRequestException("MISSING_PARAMETER", "level=emd 는 sggCd 가 필요합니다.");
             }
-            geojson = estateService.getMapRegionsEmd(sggCd, fromYm, toYm);
+            geojson = estateService.getMapRegionsEmd(propertyType, sggCd, fromYm, toYm);
         } else if ("sgg".equalsIgnoreCase(level)) {
             checkSidoCd(sidoCd);
-            geojson = estateService.getMapRegionsSgg(sidoCd, fromYm, toYm);
+            geojson = estateService.getMapRegionsSgg(propertyType, sidoCd, fromYm, toYm);
         } else if ("sido".equalsIgnoreCase(level)) {
             // stats=0 은 "경계만" — 지도가 어느 시도를 보고 있는지 판단할 때 쓴다(집계는 무겁다)
-            geojson = estateService.getMapRegionsSido(fromYm, toYm, !"0".equals(stats));
+            geojson = estateService.getMapRegionsSido(propertyType, fromYm, toYm, !"0".equals(stats));
         } else {
             throw new BadRequestException("INVALID_PARAMETER", "level 은 sido, sgg, emd 중 하나입니다.");
         }
@@ -230,7 +230,7 @@ public class EstateController {
         boolean markedOnly = "1".equals(onlyKeys) || "true".equalsIgnoreCase(onlyKeys);
         double[] box = parseBbox(bbox);
         String geojson = estateService.getMapComplexPins(
-                box[0], box[1], box[2], box[3], fromYm, toYm, limit == null ? 300 : limit,
+                propertyType, box[0], box[1], box[2], box[3], fromYm, toYm, limit == null ? 300 : limit,
                 splitKeys(keys), markedOnly);
 
         /*
@@ -292,7 +292,7 @@ public class EstateController {
             @PathVariable String aptSeq,
             @RequestParam(required = false, defaultValue = "500") int radius) {
         checkPropertyType(propertyType);
-        return estateService.getNearbyFacilities(aptSeq, radius);
+        return estateService.getNearbyFacilities(propertyType, aptSeq, radius);
     }
 
     @GetMapping(value = "/{propertyType}/complexes/{aptSeq}/boundary", produces = "application/json")
@@ -304,7 +304,7 @@ public class EstateController {
         return ResponseEntity.ok()
                 // 테두리는 바뀌지 않는다 — 넉넉히 들고 있게 한다.
                 .header("Cache-Control", "public, max-age=3600")
-                .body(estateService.getComplexBoundary(aptSeq, umdNm));
+                .body(estateService.getComplexBoundary(propertyType, aptSeq, umdNm));
     }
 
     /**
@@ -355,7 +355,7 @@ public class EstateController {
             throw new BadRequestException("INVALID_PARAMETER", "q 는 40자 이하여야 합니다.");
         }
         int size = clamp(limit, 100, 1, 500, "limit");
-        return items(estateService.getComplexes(sggCd, umdNm, keyword, size));
+        return items(estateService.getComplexes(propertyType, sggCd, umdNm, keyword, size));
     }
 
     /**
@@ -384,7 +384,7 @@ public class EstateController {
             throw new BadRequestException("INVALID_PARAMETER", "q 는 40자 이하여야 합니다.");
         }
         int size = clamp(limit, 20, 1, 50, "limit");
-        return items(estateService.searchComplexes(keyword, size));
+        return items(estateService.searchComplexes(propertyType, keyword, size));
     }
     /** 단지 기본 정보 + 평형별 요약(평형은 **전용면적** 기준). */
     @GetMapping("/{propertyType}/complexes/{aptSeq}")
@@ -394,7 +394,7 @@ public class EstateController {
             @RequestParam(required = false) String umdNm) {
         checkPropertyType(propertyType);
         checkAptSeq(aptSeq);
-        Map<String, Object> detail = estateService.getComplexDetail(aptSeq, umdNm);
+        Map<String, Object> detail = estateService.getComplexDetail(propertyType, aptSeq, umdNm);
         if (detail.isEmpty()) {
             throw new NotFoundException("COMPLEX_NOT_FOUND", "그 단지의 거래 기록을 찾지 못했습니다: " + aptSeq);
         }
@@ -414,7 +414,7 @@ public class EstateController {
         checkAptSeq(aptSeq);
         checkYm(fromYm, "fromYm");
         checkYm(toYm, "toYm");
-        return items(estateService.getComplexMonthly(aptSeq, umdNm, pyeong, fromYm, toYm));
+        return items(estateService.getComplexMonthly(propertyType, aptSeq, umdNm, pyeong, fromYm, toYm));
     }
 
     /** 단지(평형) 월별 전월세. */
@@ -430,7 +430,7 @@ public class EstateController {
         checkAptSeq(aptSeq);
         checkYm(fromYm, "fromYm");
         checkYm(toYm, "toYm");
-        return items(estateService.getComplexRentMonthly(aptSeq, umdNm, pyeong, fromYm, toYm));
+        return items(estateService.getComplexRentMonthly(propertyType, aptSeq, umdNm, pyeong, fromYm, toYm));
     }
 
     /** 단지(평형) 최근 거래 목록. */
@@ -444,7 +444,7 @@ public class EstateController {
         checkPropertyType(propertyType);
         checkAptSeq(aptSeq);
         int size = clamp(limit, 50, 1, 500, "limit");
-        return items(estateService.getComplexTrades(aptSeq, umdNm, pyeong, size));
+        return items(estateService.getComplexTrades(propertyType, aptSeq, umdNm, pyeong, size));
     }
 
     /**
@@ -464,7 +464,7 @@ public class EstateController {
         checkPropertyType(propertyType);
         checkAptSeq(aptSeq);
         int size = clamp(limit, 50, 1, 500, "limit");
-        return items(estateService.getComplexRentTrades(aptSeq, umdNm, pyeong, size));
+        return items(estateService.getComplexRentTrades(propertyType, aptSeq, umdNm, pyeong, size));
     }
 
     @GetMapping("/{propertyType}/trade/ranking")
@@ -479,7 +479,7 @@ public class EstateController {
         checkYm(fromYm, "fromYm");
         checkYm(toYm, "toYm");
         int size = clamp(limit, 20, 1, 100, "limit");
-        return items(estateService.getTradeRanking(sidoCd, fromYm, toYm, size));
+        return items(estateService.getTradeRanking(propertyType, sidoCd, fromYm, toYm, size));
     }
 
     /** 목록 응답은 {@code {"items": [...]}} 로 감싼다(옛 구현과 같은 형태). */

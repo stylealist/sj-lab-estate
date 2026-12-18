@@ -33,6 +33,8 @@ public class EstateService {
 
     private static final String TRADE_TABLE = "estate.apt_trade";
     private static final String RENT_TABLE = "estate.apt_rent";
+    private static final String OFFI_TRADE_TABLE = "estate.offi_trade";
+    private static final String OFFI_RENT_TABLE = "estate.offi_rent";
 
     /**
      * 매물 종류와 서비스 여부. 표를 만들고 수집을 붙이면 이 값을 바꾼다 — 화면
@@ -40,8 +42,24 @@ public class EstateService {
      */
     public static final List<Map<String, Object>> PROPERTY_TYPES = List.of(
             propertyType("apt", "아파트", true),
-            propertyType("offi", "오피스텔", false),
+            propertyType("offi", "오피스텔", true),
             propertyType("villa", "빌라 · 다가구", false));
+
+    private static boolean isOffi(String propertyType) {
+        return "offi".equals(propertyType);
+    }
+
+    private static String normType(String propertyType) {
+        return isOffi(propertyType) ? "offi" : "apt";
+    }
+
+    private static String tradeTable(String propertyType) {
+        return isOffi(propertyType) ? OFFI_TRADE_TABLE : TRADE_TABLE;
+    }
+
+    private static String rentTable(String propertyType) {
+        return isOffi(propertyType) ? OFFI_RENT_TABLE : RENT_TABLE;
+    }
 
     private static final Logger log = LoggerFactory.getLogger(EstateService.class);
 
@@ -70,15 +88,13 @@ public class EstateService {
      */
     private static final Duration META_TTL = Duration.ofMinutes(10);
 
-    private volatile List<Map<String, Object>> cachedRegions;
-    private volatile Instant regionsLoadedAt;
-    private volatile Map<String, Object> cachedMeta;
-    private volatile Instant metaLoadedAt;
-    private final java.util.concurrent.atomic.AtomicBoolean metaRefreshing =
-            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final Map<String, List<Map<String, Object>>> cachedRegionsByType = new ConcurrentHashMap<>();
+    private final Map<String, Instant> regionsLoadedAtByType = new ConcurrentHashMap<>();
+    private final Map<String, Map<String, Object>> cachedMetaByType = new ConcurrentHashMap<>();
+    private final Map<String, Instant> metaLoadedAtByType = new ConcurrentHashMap<>();
+    private final java.util.Set<String> metaRefreshingTypes = ConcurrentHashMap.newKeySet();
     /** 갱신이 겹쳐 같은 무거운 조회를 여러 번 돌리지 않게 한다. */
-    private final java.util.concurrent.atomic.AtomicBoolean regionsRefreshing =
-            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.Set<String> regionsRefreshingTypes = ConcurrentHashMap.newKeySet();
 
     private final ObjectProvider<EstateMapper> mapperProvider;
     private final Environment environment;
@@ -171,58 +187,57 @@ public class EstateService {
      * <p>건수는 통계 기반 <b>추정치</b>이고 {@code rows_estimated: true} 로 밝힌다. 지역 수는
      * 세지 않는다({@code count(distinct)} 도 전건 훑기라 느리다) — 화면이 지역 목록 길이로 센다.
      */
-    public Map<String, Object> getMeta() {
-        Map<String, Object> cached = cachedMeta;
-        Instant loadedAt = metaLoadedAt;
+    public Map<String, Object> getMeta(String propertyType) {
+        String type = normType(propertyType);
+        Map<String, Object> cached = cachedMetaByType.get(type);
+        Instant loadedAt = metaLoadedAtByType.get(type);
         if (cached != null && loadedAt != null && Instant.now().isBefore(loadedAt.plus(META_TTL))) {
             return cached;
         }
-        /*
-          **기한이 지나도 사용자를 기다리게 하지 않는다**(지역 목록과 같은 방식). 가진 값을
-          바로 주고 갱신은 뒤에서 한다 — 그러지 않으면 10분마다 한 사람이 그 수백 ms 를
-          혼자 물고, 하필 그 사람의 첫 화면에서 지도가 늦게 뜬다.
-        */
         if (cached != null) {
-            refreshMetaInBackground();
+            refreshMetaInBackground(type);
             return cached;
         }
-        return storeMeta();
+        return storeMeta(type);
     }
 
-    private Map<String, Object> storeMeta() {
-        Map<String, Object> loaded = loadMeta();
-        cachedMeta = loaded;
-        metaLoadedAt = Instant.now();
+    private Map<String, Object> storeMeta(String type) {
+        Map<String, Object> loaded = loadMeta(type);
+        cachedMetaByType.put(type, loaded);
+        metaLoadedAtByType.put(type, Instant.now());
         return loaded;
     }
 
-    private void refreshMetaInBackground() {
-        if (!metaRefreshing.compareAndSet(false, true)) {
+    private void refreshMetaInBackground(String type) {
+        if (!metaRefreshingTypes.add(type)) {
             return;
         }
         Thread worker = new Thread(() -> {
             try {
-                storeMeta();
+                storeMeta(type);
             } catch (Exception e) {
-                log.warn("적재 현황 갱신 실패 — 이전 값을 계속 사용한다: {}", e.getClass().getSimpleName());
+                log.warn("적재 현황 갱신 실패({}) — 이전 값을 계속 사용한다: {}", type, e.getClass().getSimpleName());
             } finally {
-                metaRefreshing.set(false);
+                metaRefreshingTypes.remove(type);
             }
-        }, "estate-meta-refresh");
+        }, "estate-meta-refresh-" + type);
         worker.setDaemon(true);
         worker.start();
     }
 
-    private Map<String, Object> loadMeta() {
+    private Map<String, Object> loadMeta(String type) {
         EstateMapper mapper = mapper();
-        Map<String, Object> meta = new LinkedHashMap<>(mapper.selectRowEstimates());
+        boolean offi = isOffi(type);
+        String tTable = tradeTable(type);
+        String rTable = rentTable(type);
+        Map<String, Object> meta = new LinkedHashMap<>(mapper.selectRowEstimates(offi));
 
-        Integer tradeFrom = periodBound(mapper, TRADE_TABLE, false);
-        Integer tradeTo = periodBound(mapper, TRADE_TABLE, true);
-        Integer rentFrom = periodBound(mapper, RENT_TABLE, false);
-        Integer rentTo = periodBound(mapper, RENT_TABLE, true);
+        Integer tradeFrom = periodBound(mapper, tTable, false);
+        Integer tradeTo = periodBound(mapper, tTable, true);
+        Integer rentFrom = periodBound(mapper, rTable, false);
+        Integer rentTo = periodBound(mapper, rTable, true);
 
-        meta.put("trade_last_load", lastLoad(mapper, TRADE_TABLE, tradeTo));
+        meta.put("trade_last_load", lastLoad(mapper, tTable, tradeTo));
         meta.put("trade_from_ym", tradeFrom);
         meta.put("trade_to_ym", tradeTo);
         meta.put("rent_from_ym", rentFrom);
@@ -264,42 +279,43 @@ public class EstateService {
      * 한다(stale-while-revalidate). 만료된 순간에 들어온 사람만 5초를 기다리는 일이 없게 하려는
      * 것이다. 갱신이 겹치지 않도록 한 번에 하나만 돌린다.
      */
-    public List<Map<String, Object>> getRegions() {
-        List<Map<String, Object>> cached = cachedRegions;
-        Instant loadedAt = regionsLoadedAt;
+    public List<Map<String, Object>> getRegions(String propertyType) {
+        String type = normType(propertyType);
+        List<Map<String, Object>> cached = cachedRegionsByType.get(type);
+        Instant loadedAt = regionsLoadedAtByType.get(type);
         boolean fresh = cached != null && loadedAt != null
                 && Instant.now().isBefore(loadedAt.plus(REGIONS_TTL));
         if (fresh) {
             return cached;
         }
         if (cached != null) {
-            refreshRegionsInBackground();
+            refreshRegionsInBackground(type);
             return cached;
         }
-        return loadRegions();
+        return loadRegions(type);
     }
 
-    private void refreshRegionsInBackground() {
-        if (!regionsRefreshing.compareAndSet(false, true)) {
+    private void refreshRegionsInBackground(String type) {
+        if (!regionsRefreshingTypes.add(type)) {
             return;
         }
         Thread worker = new Thread(() -> {
             try {
-                loadRegions();
+                loadRegions(type);
             } catch (Exception e) {
-                log.warn("지역 목록 갱신 실패 — 이전 값을 계속 사용한다: {}", e.getClass().getSimpleName());
+                log.warn("지역 목록 갱신 실패({}) — 이전 값을 계속 사용한다: {}", type, e.getClass().getSimpleName());
             } finally {
-                regionsRefreshing.set(false);
+                regionsRefreshingTypes.remove(type);
             }
-        }, "estate-regions-refresh");
+        }, "estate-regions-refresh-" + type);
         worker.setDaemon(true);
         worker.start();
     }
 
     /** 시군구 건수 + 시도 이름을 합쳐 캐시에 넣는다. */
-    private List<Map<String, Object>> loadRegions() {
+    private List<Map<String, Object>> loadRegions(String type) {
         EstateMapper mapper = mapper();
-        List<Map<String, Object>> rows = mapper.selectRegions();
+        List<Map<String, Object>> rows = mapper.selectRegions(isOffi(type));
 
         // 시도 이름은 17행짜리 표에서 따로 읽어 코드 앞 2자리로 붙인다
         // (이 조인을 무거운 집계 쿼리에 넣으면 5.1초 → 19.7초가 된다. 2026-10-13 실측)
@@ -328,8 +344,8 @@ public class EstateService {
             merged.add(item);
         }
 
-        cachedRegions = merged;
-        regionsLoadedAt = Instant.now();
+        cachedRegionsByType.put(type, merged);
+        regionsLoadedAtByType.put(type, Instant.now());
         return merged;
     }
 
@@ -351,34 +367,27 @@ public class EstateService {
     @EventListener(ApplicationReadyEvent.class)
     public void warmUpComplexIndex() {
         Thread worker = new Thread(() -> {
-            try {
-                long started = System.currentTimeMillis();
-                int count = complexIndex().size();
-                log.info("단지 검색 색인 예열 완료: {}개 ({}ms)", count, System.currentTimeMillis() - started);
-            } catch (Exception e) {
-                log.info("단지 검색 색인 예열 건너뜀: {}", e.getClass().getSimpleName());
+            for (String type : List.of("apt", "offi")) {
+                try {
+                    long started = System.currentTimeMillis();
+                    int count = complexIndex(type).size();
+                    log.info("단지 검색 색인 예열 완료({}): {}개 ({}ms)", type, count, System.currentTimeMillis() - started);
+                } catch (Exception e) {
+                    log.info("단지 검색 색인 예열 건너뜀({}): {}", type, e.getClass().getSimpleName());
+                }
             }
         }, "estate-complex-index-warmup");
         worker.setDaemon(true);
         worker.start();
     }
-    /**
-     * 첫 화면 부근의 핀 조회를 기동 직후 한 번 돌려 둔다(2026-12-18 사용자 지적: "처음 들어가면
-     * 핀이 뜨는 데 3~4초가 걸린다").
-     *
-     * <p>핀 캐시 키는 화면 크기에 따라 달라 <b>같은 키를 맞출 수는 없다.</b> 대신 그 지역 거래 표를
-     * DB 가 한 번 읽어 두게 한다 — 실측: 처음 건드리는 지역 1.4~1.7초 → 한 번 읽은 뒤 옆 상자 0.35초.
-     *
-     * <p><b>지역 예열과 따로, 자기 스레드에서</b> 돈다(색인 예열과 같은 까닭). 지역 목록 예열 뒤에
-     * 두었더니 그것이 27초를 먹어 기동 35초 뒤에야 준비됐다.
-     */
+
     @EventListener(ApplicationReadyEvent.class)
     public void warmUpFirstScreenPins() {
         Thread worker = new Thread(() -> {
             try {
-                int[] period = defaultPeriod();
+                int[] period = defaultPeriod("apt");
                 long started = System.currentTimeMillis();
-                getMapComplexPins(DEFAULT_PIN_WARM_BBOX[0], DEFAULT_PIN_WARM_BBOX[1],
+                getMapComplexPins("apt", DEFAULT_PIN_WARM_BBOX[0], DEFAULT_PIN_WARM_BBOX[1],
                         DEFAULT_PIN_WARM_BBOX[2], DEFAULT_PIN_WARM_BBOX[3],
                         period == null ? null : period[0], period == null ? null : period[1],
                         DEFAULT_PIN_LIMIT, java.util.List.of(), false);
@@ -395,46 +404,26 @@ public class EstateService {
     public void warmUpRegions() {
         Thread worker = new Thread(() -> {
             try {
-                // 적재 현황을 먼저 받아 둔다(2026-12-09) — 화면이 이 값으로 **기본 기간**을
-                // 정하고 그제서야 지도가 핀을 부른다. 짧고(수백 ms) 지역 목록보다 먼저 쓰인다.
                 long metaStarted = System.currentTimeMillis();
-                getMeta();
+                getMeta("apt");
                 log.info("적재 현황 예열 완료: ({}ms)", System.currentTimeMillis() - metaStarted);
 
                 long started = System.currentTimeMillis();
-                int count = getRegions().size();
+                int count = getRegions("apt").size();
                 log.info("지역 목록 예열 완료: {}개 ({}ms)", count, System.currentTimeMillis() - started);
 
-                /*
-                  지도 경계도 미리 깎아 둔다 — 첫 방문자가 8초를 기다리지 않도록.
-
-                  **화면이 부르는 것과 똑같은 세 가지를, 똑같은 기간으로** 받아 둔다(2026-12-09).
-                  종전에는 서울 시군구를 기간 없이(`null`) 한 번만 깨웠는데, 화면은 늘 기간을
-                  붙여 부르므로 **캐시 키가 어긋나** 집계를 다시 읽었다(실측 2.7초). 시도 경계와
-                  기본 지역 읍면동은 아예 예열 대상이 아니어서 각각 2.0초·2.3초였다.
-                  (같은 함정이 2026-10-28 에 한 번 기록돼 있는데 서울만 고쳐져 있었다.)
-                */
-                int[] firstScreen = defaultPeriod();
+                int[] firstScreen = defaultPeriod("apt");
                 Integer firstFrom = firstScreen == null ? null : firstScreen[0];
                 Integer firstTo = firstScreen == null ? null : firstScreen[1];
                 long mapStarted = System.currentTimeMillis();
-                getMapRegionsSido(firstFrom, firstTo, false);
-                getMapRegionsSgg("11", firstFrom, firstTo);
-                getMapRegionsEmd(DEFAULT_SGG_CD, firstFrom, firstTo);
+                getMapRegionsSido("apt", firstFrom, firstTo, false);
+                getMapRegionsSgg("apt", "11", firstFrom, firstTo);
+                getMapRegionsEmd("apt", DEFAULT_SGG_CD, firstFrom, firstTo);
                 log.info("지도 경계 예열 완료: 첫 화면 3종 ({}ms)", System.currentTimeMillis() - mapStarted);
 
-                /*
-                  **화면 기본 지역(강남구)의 패널 자료도 받아 둔다**(2026-12-09). 첫 화면에서
-                  읍면동 목록과 단지 목록을 바로 부르는데, 담아 두기 전에는 그 둘이 각각
-                  0.2초·0.3초였다(처음 건드리는 시군구는 0.7초·1.3초). 기본값이 정해져 있으니
-                  **누가 들어오든 같은 둘**이라 예열이 그대로 맞는다.
-
-                  기본 지역을 화면과 서버 두 곳에 적어 두지 않으려고 상수 하나(DEFAULT_SGG_CD)로
-                  둔다 — 화면 기본값을 바꾸면 여기만 같이 고치면 된다.
-                */
                 long panelStarted = System.currentTimeMillis();
-                getEmdList(DEFAULT_SGG_CD);
-                getComplexes(DEFAULT_SGG_CD, null, null, DEFAULT_COMPLEX_LIMIT);
+                getEmdList("apt", DEFAULT_SGG_CD);
+                getComplexes("apt", DEFAULT_SGG_CD, null, null, DEFAULT_COMPLEX_LIMIT);
                 log.info("기본 지역 패널 예열 완료: {} ({}ms)", DEFAULT_SGG_CD,
                         System.currentTimeMillis() - panelStarted);
 
@@ -448,19 +437,9 @@ public class EstateService {
         worker.start();
     }
 
-    /**
-     * 서울 말고 나머지 시도의 경계도 뒤에서 미리 깎아 둔다.
-     *
-     * <p>경계 단순화는 한 번만 하면 캐시에 남지만 <b>처음 한 번이 느리다</b>(경기도 12.7초 —
-     * 2026-10-14 실측. 시군구가 많고 섬·해안선이 복잡한 시도가 특히 오래 걸린다). 다른 시도를
-     * 처음 누른 사람이 그 시간을 혼자 부담하지 않도록 기동 후에 한 번씩 돌려 둔다.
-     *
-     * <p>한 번에 하나씩, 사이를 조금 띄워 돈다 — 기동 직후에 DB를 몰아치면 정작 화면 조회가
-     * 밀린다. 실패한 시도는 건너뛰고 다음으로 간다(그 시도는 누를 때 받으면 된다).
-     */
     private void warmUpRemainingSido() {
         List<String> sidoCodes = new ArrayList<>();
-        for (Map<String, Object> region : getRegions()) {
+        for (Map<String, Object> region : getRegions("apt")) {
             Object code = region.get("sido_cd");
             String sidoCd = code == null ? "" : String.valueOf(code);
             if (!sidoCd.isBlank() && !"11".equals(sidoCd) && !sidoCodes.contains(sidoCd)) {
@@ -468,9 +447,7 @@ public class EstateService {
             }
         }
 
-        // **화면이 쓰는 기간으로 예열한다**(2026-10-28). 기간 없이 예열하면 경계만 캐시에 남고
-        // 화면이 부르는 키(기간 포함)는 비어 있어, 결국 사용자가 집계를 기다렸다.
-        int[] period = defaultPeriod();
+        int[] period = defaultPeriod("apt");
         Integer fromYm = period == null ? null : period[0];
         Integer toYm = period == null ? null : period[1];
 
@@ -478,7 +455,7 @@ public class EstateService {
         int done = 0;
         for (String sidoCd : sidoCodes) {
             try {
-                getMapRegionsSgg(sidoCd, fromYm, toYm);
+                getMapRegionsSgg("apt", sidoCd, fromYm, toYm);
                 done++;
                 Thread.sleep(500L);
             } catch (InterruptedException e) {
@@ -492,19 +469,14 @@ public class EstateService {
                 System.currentTimeMillis() - started);
     }
 
-    /**
-     * 화면 기본 기간(가장 최근 달부터 12개월). 프론트 {@code buildMonthOptions} 와 같은 규칙이라
-     * 예열한 캐시가 실제 호출과 맞아떨어진다. 거래가 없으면 {@code null}.
-     */
-    private int[] defaultPeriod() {
-        Integer latest = periodBound(mapper(), TRADE_TABLE, true);
+    private int[] defaultPeriod(String propertyType) {
+        Integer latest = periodBound(mapper(), tradeTable(propertyType), true);
         if (latest == null) {
             return null;
         }
         int toYm = latest;
         int year = toYm / 100;
         int month = toYm % 100;
-        // 11개월 뒤로 — 최근 달을 포함해 12개월이 된다
         month -= 11;
         while (month <= 0) {
             month += 12;
@@ -513,24 +485,17 @@ public class EstateService {
         return new int[] {year * 100 + month, toYm};
     }
 
-    /**
-     * 전국 시도 집계를 화면 기본 기간으로 미리 계산해 둔다.
-     *
-     * <p>화면 기본값은 "가장 최근 달부터 12개월"이다(프론트 `buildMonthOptions`). 그 조합을 미리
-     * 계산해 두면 사용자가 지도를 끝까지 줌아웃해도 색이 바로 보인다. 다른 기간을 고르면
-     * 그때는 경계만 먼저 나가고 집계가 뒤따라온다.
-     */
     private void warmUpSidoStats() {
         try {
-            int[] period = defaultPeriod();
+            int[] period = defaultPeriod("apt");
             if (period == null) {
                 return;
             }
             int fromYm = period[0];
             int toYm = period[1];
             long started = System.currentTimeMillis();
-            sidoStatsCache.put("sido:" + fromYm + "-" + toYm,
-                    mapper().selectRegionStatsSido(fromYm, toYm));
+            sidoStatsCache.put("apt:sido:" + fromYm + "-" + toYm,
+                    mapper().selectRegionStatsSido(false, fromYm, toYm));
             log.info("전국 시도 집계 예열 완료: {}~{} ({}ms)", fromYm, toYm,
                     System.currentTimeMillis() - started);
         } catch (RuntimeException e) {
@@ -618,47 +583,43 @@ public class EstateService {
      * <p>종전에는 "자연키 인덱스를 타서 빠르다(51ms)"고 적혀 있었는데 그건 <b>두 번째부터</b>다
      * — 처음 건드리는 시군구는 741ms 였다(2026-12-09 실측). 그래서 담아 둔다.
      */
-    public List<Map<String, Object>> getEmdList(String sggCd) {
-        return cachedSggRows("emd:" + sggCd, () -> mapper().selectEmdList(sggCd));
+    public List<Map<String, Object>> getEmdList(String propertyType, String sggCd) {
+        String type = normType(propertyType);
+        return cachedSggRows(type + ":emd:" + sggCd, () -> mapper().selectEmdList(isOffi(type), sggCd));
     }
 
-    /**
-     * 매매 월별 추세. 범위에 따라 읽는 곳이 다르다.
-     *
-     * <ul>
-     *   <li>읍면동까지 고르면 원본에서 계산한다 — 집계 뷰는 시군구 단위로 묶여 있어 쓸 수 없다.</li>
-     *   <li>시군구만 고르면 미리 집계된 뷰를 쓴다(가장 빠르다).</li>
-     *   <li>전국이면 원본에서 월별로 다시 합친다(뷰를 그대로 평균하면 틀린다).</li>
-     * </ul>
-     */
-    public List<Map<String, Object>> getTradeMonthly(String sggCd, String umdNm, Integer fromYm, Integer toYm) {
+    public List<Map<String, Object>> getTradeMonthly(
+            String propertyType, String sggCd, String umdNm, Integer fromYm, Integer toYm) {
         EstateMapper mapper = mapper();
+        boolean offi = isOffi(propertyType);
         boolean hasSgg = sggCd != null && !sggCd.isBlank();
         if (hasSgg && umdNm != null && !umdNm.isBlank()) {
-            return mapper.selectTradeMonthlyByUmd(sggCd, umdNm, fromYm, toYm);
+            return mapper.selectTradeMonthlyByUmd(offi, sggCd, umdNm, fromYm, toYm);
         }
         if (hasSgg) {
-            return mapper.selectTradeMonthlyBySgg(sggCd, fromYm, toYm);
+            return mapper.selectTradeMonthlyBySgg(offi, sggCd, fromYm, toYm);
         }
-        return mapper.selectTradeMonthlyNationwide(fromYm, toYm);
+        return mapper.selectTradeMonthlyNationwide(offi, fromYm, toYm);
     }
 
     /** 전월세 월별 추세. 범위에 따라 읽는 곳이 다르다(매매와 같은 규칙). */
-    public List<Map<String, Object>> getRentMonthly(String sggCd, String umdNm, Integer fromYm, Integer toYm) {
+    public List<Map<String, Object>> getRentMonthly(
+            String propertyType, String sggCd, String umdNm, Integer fromYm, Integer toYm) {
         EstateMapper mapper = mapper();
+        boolean offi = isOffi(propertyType);
         boolean hasSgg = sggCd != null && !sggCd.isBlank();
         if (hasSgg && umdNm != null && !umdNm.isBlank()) {
-            return mapper.selectRentMonthlyByUmd(sggCd, umdNm, fromYm, toYm);
+            return mapper.selectRentMonthlyByUmd(offi, sggCd, umdNm, fromYm, toYm);
         }
         if (hasSgg) {
-            return mapper.selectRentMonthlyBySgg(sggCd, fromYm, toYm);
+            return mapper.selectRentMonthlyBySgg(offi, sggCd, fromYm, toYm);
         }
-        return mapper.selectRentMonthlyNationwide(fromYm, toYm);
+        return mapper.selectRentMonthlyNationwide(offi, fromYm, toYm);
     }
 
     public List<Map<String, Object>> getTrades(
-            String sggCd, String umdNm, Integer fromYm, Integer toYm, String aptNm, int limit) {
-        return new ArrayList<>(mapper().selectTrades(sggCd, umdNm, fromYm, toYm, aptNm, limit));
+            String propertyType, String sggCd, String umdNm, Integer fromYm, Integer toYm, String aptNm, int limit) {
+        return new ArrayList<>(mapper().selectTrades(isOffi(propertyType), sggCd, umdNm, fromYm, toYm, aptNm, limit));
     }
 
     // ── 지도 ────────────────────────────────────────────────────────────
@@ -743,29 +704,30 @@ public class EstateService {
      * @param withStats false 면 집계를 아예 건드리지 않는다 — 지도가 "지금 어느 시도인가"를
      *                  판단하려고 경계만 필요할 때 쓴다(그 호출이 전국 집계를 깨우면 안 된다).
      */
-    public String getMapRegionsSido(Integer fromYm, Integer toYm, boolean withStats) {
+    public String getMapRegionsSido(String propertyType, Integer fromYm, Integer toYm, boolean withStats) {
+        String type = normType(propertyType);
         List<Map<String, Object>> boundaries = boundaryCache.computeIfAbsent(
                 "sido:ALL", key -> mapper().selectBoundarySido(TOLERANCE_SIDO));
         if (!withStats) {
             return toFeatureCollection(boundaries, null, "sido", false);
         }
-        String key = "sido:" + fromYm + "-" + toYm;
+        String key = type + ":sido:" + fromYm + "-" + toYm;
         List<Map<String, Object>> stats = sidoStatsCache.get(key);
         if (stats != null) {
             return toFeatureCollection(boundaries, stats, "sido", false);
         }
-        loadSidoStatsInBackground(key, fromYm, toYm);
+        loadSidoStatsInBackground(type, key, fromYm, toYm);
         return toFeatureCollection(boundaries, null, "sido", true);
     }
 
-    private void loadSidoStatsInBackground(String key, Integer fromYm, Integer toYm) {
+    private void loadSidoStatsInBackground(String type, String key, Integer fromYm, Integer toYm) {
         if (!sidoStatsLoading.add(key)) {
             return;
         }
         Thread worker = new Thread(() -> {
             try {
                 long started = System.currentTimeMillis();
-                List<Map<String, Object>> stats = mapper().selectRegionStatsSido(fromYm, toYm);
+                List<Map<String, Object>> stats = mapper().selectRegionStatsSido(isOffi(type), fromYm, toYm);
                 sidoStatsCache.put(key, stats);
                 log.info("전국 시도 집계 완료: {} ({}ms)", key, System.currentTimeMillis() - started);
             } catch (RuntimeException e) {
@@ -773,15 +735,16 @@ public class EstateService {
             } finally {
                 sidoStatsLoading.remove(key);
             }
-        }, "estate-sido-stats");
+        }, "estate-sido-stats-" + type);
         worker.setDaemon(true);
         worker.start();
     }
 
     /** 시군구 경계 + 평균가(GeoJSON). 시도를 주면 그 안만 — 전국은 경계가 크다. */
-    public String getMapRegionsSgg(String sidoCd, Integer fromYm, Integer toYm) {
+    public String getMapRegionsSgg(String propertyType, String sidoCd, Integer fromYm, Integer toYm) {
+        String type = normType(propertyType);
         boolean hasSido = sidoCd != null && !sidoCd.isBlank();
-        String cacheKey = "sgg:" + (hasSido ? sidoCd : "ALL") + ":" + fromYm + "-" + toYm;
+        String cacheKey = type + ":sgg:" + (hasSido ? sidoCd : "ALL") + ":" + fromYm + "-" + toYm;
         CachedJson cached = mapJsonCache.get(cacheKey);
         if (cached != null && cached.fresh()) {
             return cached.json;
@@ -790,22 +753,24 @@ public class EstateService {
         List<Map<String, Object>> boundaries = boundaryCache.computeIfAbsent(
                 "sgg:" + (hasSido ? sidoCd : "ALL"),
                 key -> mapper().selectBoundarySgg(hasSido ? sidoCd : null, tolerance));
-        List<Map<String, Object>> stats = mapper().selectRegionStatsSgg(hasSido ? sidoCd : null, fromYm, toYm);
+        List<Map<String, Object>> stats =
+                mapper().selectRegionStatsSgg(isOffi(type), hasSido ? sidoCd : null, fromYm, toYm);
         String json = toFeatureCollection(boundaries, stats, "sgg");
         mapJsonCache.put(cacheKey, new CachedJson(json));
         return json;
     }
 
     /** 한 시군구 안의 읍면동 경계 + 평균가(GeoJSON). */
-    public String getMapRegionsEmd(String sggCd, Integer fromYm, Integer toYm) {
-        String cacheKey = "emd:" + sggCd + ":" + fromYm + "-" + toYm;
+    public String getMapRegionsEmd(String propertyType, String sggCd, Integer fromYm, Integer toYm) {
+        String type = normType(propertyType);
+        String cacheKey = type + ":emd:" + sggCd + ":" + fromYm + "-" + toYm;
         CachedJson cached = mapJsonCache.get(cacheKey);
         if (cached != null && cached.fresh()) {
             return cached.json;
         }
         List<Map<String, Object>> boundaries = boundaryCache.computeIfAbsent(
                 "emd:" + sggCd, key -> mapper().selectBoundaryEmd(sggCd, TOLERANCE_EMD));
-        List<Map<String, Object>> stats = mapper().selectRegionStatsEmd(sggCd, fromYm, toYm);
+        List<Map<String, Object>> stats = mapper().selectRegionStatsEmd(isOffi(type), sggCd, fromYm, toYm);
         String json = toFeatureCollection(boundaries, stats, "emd");
         mapJsonCache.put(cacheKey, new CachedJson(json));
         return json;
@@ -823,17 +788,10 @@ public class EstateService {
      * 다시 셌다</b>(실측 55ms) — 지도를 옮길 때마다 붙는 비용이었다(2026-10-28). 수집이 돌 때만
      * 바뀌는 값이라 1분 들고 있어도 화면 안내가 늦지 않는다.
      */
-    private volatile long[] complexProgress = null;
-    private volatile long complexProgressAt = 0L;
+    private final Map<String, long[]> complexProgressByType = new ConcurrentHashMap<>();
+    private final Map<String, Long> complexProgressAtByType = new ConcurrentHashMap<>();
     private static final long PROGRESS_TTL_MS = 60_000L;
 
-    /**
-     * 핀 응답(GeoJSON 문자열) 캐시.
-     *
-     * <p>화면은 bbox 를 1km 격자로 끊어 묻기 때문에(프론트 {@code pinBboxKey}) 같은 영역을
-     * 되돌아오면 <b>같은 요청</b>이 된다. 조립까지 끝낸 응답을 들고 있다가 그대로 내준다.
-     * 좌표가 아직 준비 중인 응답은 담지 않는다 — 진행률이 굳어 "준비 중"이 멈춰 보인다.
-     */
     private final java.util.Map<String, CachedJson> pinJsonCache =
             new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -843,40 +801,29 @@ public class EstateService {
     /** 핀 캐시 항목 수 상한(응답이 100KB 대라 무한정 담을 수 없다). 넘으면 비우고 다시 쌓는다. */
     private static final int PIN_JSON_CACHE_MAX = 300;
 
-    /**
-     * 단지 마스터 표가 있는지. <b>없을 수 있다</b> — DDL 은 DB 담당자가 실행하는 규칙이라
-     * 코드가 먼저 배포되는 상황이 정상이다. 없는데 조회하면 500 이 나므로 먼저 확인하고,
-     * 결과를 들고 있다가 <b>60초마다 다시 본다</b>(표가 생기면 재기동 없이 반영되도록).
-     */
-    private volatile boolean complexTableExists = false;
-    private volatile long complexTableCheckedAt = 0L;
+    private final Map<String, Boolean> complexTableExistsByType = new ConcurrentHashMap<>();
+    private final Map<String, Long> complexTableCheckedAtByType = new ConcurrentHashMap<>();
 
-    private boolean complexTableReady() {
-        // **한 번 있다고 확인했으면 다시 묻지 않는다.** 표는 사라지지 않는데, 종전에는 매 호출마다
-        // 다시 묻고 **오류가 나면 "없음"으로 뒤집었다** — DB 연결이 잠깐 끊기면 화면에 "단지 좌표
-        // 표를 만들면 수집이 시작됩니다"가 뜨고 핀이 사라졌다(2026-10-22 실제 발생).
-        if (complexTableExists) {
+    private boolean complexTableReady(String propertyType) {
+        String type = normType(propertyType);
+        if (Boolean.TRUE.equals(complexTableExistsByType.get(type))) {
             return true;
         }
         long now = System.currentTimeMillis();
-        if (now - complexTableCheckedAt > 60_000L) {
+        if (now - complexTableCheckedAtByType.getOrDefault(type, 0L) > 60_000L) {
             try {
-                complexTableExists = mapper().existsComplexTable() != null;
+                boolean exists = mapper().existsComplexTable(isOffi(type)) != null;
+                complexTableExistsByType.put(type, exists);
             } catch (RuntimeException e) {
-                // 연결 문제와 "표 없음"은 구분할 수 없다 — 다음 확인 때 다시 본다(값은 그대로 false).
-                log.info("단지 표 확인 실패: {}", e.getClass().getSimpleName());
+                log.info("단지 표 확인 실패({}): {}", type, e.getClass().getSimpleName());
             }
-            complexTableCheckedAt = now;
+            complexTableCheckedAtByType.put(type, now);
         }
-        return complexTableExists;
+        return Boolean.TRUE.equals(complexTableExistsByType.get(type));
     }
 
-    /**
-     * 테두리 컬럼이 있는지. 좌표 표보다 <b>나중에 더해진 컬럼</b>이라 없을 수 있다 —
-     * 표 확인과 같은 방식으로 60초마다 다시 본다(컬럼이 생기면 재기동 없이 반영된다).
-     */
-    private volatile boolean boundaryColumnExists = false;
-    private volatile long boundaryColumnCheckedAt = 0L;
+    private final Map<String, Boolean> boundaryColumnExistsByType = new ConcurrentHashMap<>();
+    private final Map<String, Long> boundaryColumnCheckedAtByType = new ConcurrentHashMap<>();
 
     /**
      * 지도 데이터(`map` 스키마) 읽기 권한이 있는지. <b>없는 것이 정상 상태</b>다 —
@@ -920,7 +867,7 @@ public class EstateService {
      *               넓히면 사각형이 커져 훑는 양이 함께 늘어난다. <b>가장 가까운 한 곳에는
      *               반경을 걸지 않는다</b>(외곽 단지는 줄이 통째로 비어 버린다).
      */
-    public Map<String, Object> getNearbyFacilities(String aptSeq, int radius) {
+    public Map<String, Object> getNearbyFacilities(String propertyType, String aptSeq, int radius) {
         Map<String, Object> result = new LinkedHashMap<>();
         int capped = Math.max(100, Math.min(radius, 2000));
         result.put("radius_m", capped);
@@ -935,11 +882,12 @@ public class EstateService {
         // 나중에 생긴 표(학교·공원·어린이집·도서관·전통시장)는 따로 본다 —
         // 없으면 그 줄만 빠지고 나머지는 그대로 나온다.
         List<String> optional = readyOptionalKinds();
+        boolean offi = isOffi(propertyType);
         String sggCd = sggCdOf(aptSeq);
         List<Map<String, Object>> counts =
-                mapper().selectNearbyFacilities(sggCd, aptSeq, capped, optional);
+                mapper().selectNearbyFacilities(offi, sggCd, aptSeq, capped, optional);
         List<Map<String, Object>> nearest =
-                mapper().selectNearestFacilities(sggCd, aptSeq, optional);
+                mapper().selectNearestFacilities(offi, sggCd, aptSeq, optional);
 
         Map<String, Object> countByKind = new LinkedHashMap<>();
         if (counts != null) {
@@ -1144,113 +1092,79 @@ public class EstateService {
                 + ",\"items\":" + (items == null ? "[]" : items) + "}";
     }
 
-    private boolean boundaryColumnReady() {
-        if (!complexTableReady()) {
+    private boolean boundaryColumnReady(String propertyType) {
+        String type = normType(propertyType);
+        if (!complexTableReady(type)) {
             return false;
         }
-        // 표 확인과 같은 이유로 **한 번 확인하면 뒤집지 않는다**(컬럼도 사라지지 않는다).
-        if (boundaryColumnExists) {
+        if (Boolean.TRUE.equals(boundaryColumnExistsByType.get(type))) {
             return true;
         }
         long now = System.currentTimeMillis();
-        if (now - boundaryColumnCheckedAt > 60_000L) {
+        if (now - boundaryColumnCheckedAtByType.getOrDefault(type, 0L) > 60_000L) {
             try {
-                boundaryColumnExists = mapper().existsComplexBoundaryColumn() != null;
+                boolean exists = mapper().existsComplexBoundaryColumn(isOffi(type)) != null;
+                boundaryColumnExistsByType.put(type, exists);
             } catch (RuntimeException e) {
-                log.info("테두리 컬럼 확인 실패: {}", e.getClass().getSimpleName());
+                log.info("테두리 컬럼 확인 실패({}): {}", type, e.getClass().getSimpleName());
             }
-            boundaryColumnCheckedAt = now;
+            boundaryColumnCheckedAtByType.put(type, now);
         }
-        return boundaryColumnExists;
+        return Boolean.TRUE.equals(boundaryColumnExistsByType.get(type));
     }
 
-    /**
-     * 고른 단지의 테두리(GeoJSON Feature).
-     *
-     * <p>아직 못 받았거나 컬럼이 없으면 <b>오류가 아니라 비어 있다고</b> 답한다 — 테두리가 없어도
-     * 핀과 팝업은 그대로 동작해야 하고, 화면이 "없음"을 조용히 넘길 수 있어야 한다.
-     */
-    public String getComplexBoundary(String aptSeq, String umdNm) {
-        if (!boundaryColumnReady()) {
+    public String getComplexBoundary(String propertyType, String aptSeq, String umdNm) {
+        String type = normType(propertyType);
+        if (!boundaryColumnReady(type)) {
             return "{\"available\":false,\"reason\":\"NOT_READY\",\"feature\":null}";
         }
-        Map<String, Object> row = mapper().selectComplexBoundary(sggCdOf(aptSeq), aptSeq);
+        Map<String, Object> row = mapper().selectComplexBoundary(isOffi(type), sggCdOf(aptSeq), aptSeq);
         Object geometry = row == null ? null : row.get("geometry");
         if (geometry == null) {
             return "{\"available\":false,\"reason\":\"NO_BOUNDARY\",\"feature\":null}";
         }
-        // area_m2 는 이 테두리가 덮는 넓이다(화면에서 "단지 영역 약 N㎡"로 보여 준다).
-        // 테두리 자체가 건물 외곽을 두르고 다듬은 값이라 **법정 대지면적이 아니라 추정치**다.
         return "{\"available\":true,\"feature\":{\"type\":\"Feature\",\"geometry\":" + geometry
                 + ",\"properties\":{\"apt_seq\":\"" + escape(aptSeq) + "\""
                 + ",\"area_m2\":" + numberOrNull(row, "area_m2") + "}}}";
     }
 
-    /**
-     * 화면 영역 안의 단지 핀(GeoJSON).
-     *
-     * <p>좌표가 아직 없으면 <b>빈 목록과 함께 그 사실을 응답에 담는다</b> — 화면이 "핀이 없는
-     * 지도"와 "아직 좌표를 못 받은 지도"를 구분해 알려 줄 수 있어야 한다. 수집 진행률(전체/받은 수)도
-     * 같이 내려 화면에 "44,581개 중 0개" 처럼 보여 준다.
-     */
     public String getMapComplexPins(
+            String propertyType,
             double minX, double minY, double maxX, double maxY, Integer fromYm, Integer toYm, int limit,
             java.util.List<String> keys, boolean onlyKeys) {
+        String type = normType(propertyType);
         int capped = Math.max(1, Math.min(limit, PIN_LIMIT_MAX));
-        /*
-          내 단지 목록은 **정리해서** 쓴다 — 중복을 지우고 개수를 막는다. 화면이 보내는 값이라
-          길이를 믿을 수 없고, 질의의 `in (...)` 이 끝없이 길어지면 계획이 나빠진다.
-        */
         java.util.List<String> marked = normalizeKeys(keys);
-        if (!complexTableReady()) {
+        if (!complexTableReady(type)) {
             return "{\"type\":\"FeatureCollection\",\"features\":[],\"coordinates_ready\":false,"
                     + "\"reason\":\"NO_TABLE\",\"message\":\"단지 좌표 표가 아직 만들어지지 않았습니다.\"}";
         }
 
-        /*
-          **무거운 조회(화면 영역)와 보충 조회(내 단지)를 다른 키로 담는다**(2026-12-09).
-
-          종전에는 내 단지 목록을 화면 영역 조회에 섞어 보내 **캐시 키에 그 목록까지** 들어갔다.
-          그러면 로그인한 사람은 저마다 자기 키를 쓰므로 **무거운 조회를 아무도 나눠 쓰지 못한다**
-          (바로 그 조회가 0.5초짜리다). 지금은 화면 영역 조회에 목록이 끼지 않아 **모두가 같은
-          것을 받고**, 사람마다 다른 부분만 가벼운 보충 조회로 받는다(기본키로 몇 개를 찾는다).
-
-          bbox 는 화면이 1km 격자로 끊어 보내므로 그대로 키로 써도 같은 영역이 같은 키가 된다.
-        */
         if (onlyKeys && marked.isEmpty()) {
             return "{\"type\":\"FeatureCollection\",\"coordinates_ready\":true,"
                     + "\"pins_truncated\":false,\"features\":[]}";
         }
         String cacheKey = onlyKeys
-                ? "k:" + marked.hashCode() + ":" + fromYm + "-" + toYm
-                : Math.round(minX) + "," + Math.round(minY) + "," + Math.round(maxX) + ","
+                ? type + ":k:" + marked.hashCode() + ":" + fromYm + "-" + toYm
+                : type + ":" + Math.round(minX) + "," + Math.round(minY) + "," + Math.round(maxX) + ","
                         + Math.round(maxY) + ":" + fromYm + "-" + toYm + ":" + capped;
         CachedJson cachedPins = pinJsonCache.get(cacheKey);
         if (cachedPins != null && cachedPins.fresh(PIN_JSON_TTL_MS)) {
             return cachedPins.json;
         }
 
-        long[] progress = complexProgressCached();
+        long[] progress = complexProgressCached(type);
         long total = progress[0];
         long geocoded = progress[1];
 
-        // **Feature 배열은 DB 가 만들어 준다**(2026-10-28) — 행 목록을 Map 으로 옮기는 비용이
-        // 단지 381개에 400ms 였다(DB 쿼리 자체는 62ms). 받은 문자열에 머리말만 붙인다.
-        // 한 행·두 칸(features · picked_count)이라 그 비용은 없다.
         Map<String, Object> row = geocoded == 0
                 ? null
-                : mapper().selectComplexPins(minX, minY, maxX, maxY, fromYm, toYm,
+                : mapper().selectComplexPins(isOffi(type), minX, minY, maxX, maxY, fromYm, toYm,
                         onlyKeys ? Math.max(capped, marked.size()) : capped, marked, onlyKeys);
         String features = row == null ? null : (String) row.get("features");
         if (features == null || features.isBlank()) {
             features = "[]";
         }
-        /*
-          **상한에 잘렸는지 함께 알려 준다**(2026-12-09). 화면은 "내 단지를 먼저 골라 달라"는
-          목록을 지도보다 늦게 받는데, 잘리지 않았으면 그 목록을 보내도 결과가 같다 — 같은
-          화면을 한 번 더 받지 않게 하려고 이 값을 내려보낸다. **결과 개수로는 판정할 수
-          없다**(고른 뒤 기간 조건으로 더 걸러내므로 잘려도 개수가 상한보다 적다).
-        */
         boolean truncated = !onlyKeys && row != null && longOf(row.get("picked_count")) >= capped;
 
         String json = "{\"type\":\"FeatureCollection\",\"coordinates_ready\":" + (geocoded > 0)
@@ -1259,7 +1173,6 @@ public class EstateService {
                 + ",\"pins_truncated\":" + truncated
                 + ",\"features\":" + features + "}";
 
-        // 준비 중인 응답은 담지 않는다 — 진행률이 굳어 화면 안내가 멈춘 것처럼 보인다.
         if (geocoded > 0) {
             if (pinJsonCache.size() >= PIN_JSON_CACHE_MAX) {
                 pinJsonCache.clear();
@@ -1299,22 +1212,24 @@ public class EstateService {
     }
 
     /** 좌표 진행률. 1분 안에 다시 물으면 들고 있던 값을 준다. */
-    private long[] complexProgressCached() {
-        long[] cached = complexProgress;
-        if (cached != null && System.currentTimeMillis() - complexProgressAt < PROGRESS_TTL_MS) {
+    private long[] complexProgressCached(String propertyType) {
+        String type = normType(propertyType);
+        long[] cached = complexProgressByType.get(type);
+        long at = complexProgressAtByType.getOrDefault(type, 0L);
+        if (cached != null && System.currentTimeMillis() - at < PROGRESS_TTL_MS) {
             return cached;
         }
         long[] fresh = cached == null ? new long[] {0, 0} : cached;
         try {
-            Map<String, Object> progress = mapper().selectComplexGeocodeStats();
+            Map<String, Object> progress = mapper().selectComplexGeocodeStats(isOffi(type));
             if (progress != null) {
                 fresh = new long[] {asLong(progress.get("total")), asLong(progress.get("geocoded"))};
             }
         } catch (RuntimeException e) {
-            log.info("좌표 진행률을 읽지 못했다: {}", e.getClass().getSimpleName());
+            log.info("좌표 진행률을 읽지 못했다({}): {}", type, e.getClass().getSimpleName());
         }
-        complexProgress = fresh;
-        complexProgressAt = System.currentTimeMillis();
+        complexProgressByType.put(type, fresh);
+        complexProgressAtByType.put(type, System.currentTimeMillis());
         return fresh;
     }
 
@@ -1401,15 +1316,20 @@ public class EstateService {
      * 걸리는데, 그것을 단지 상세 요청이 기다리게 하면 안 된다. 지역 목록은 기동 직후 예열되므로
      * 평소에는 늘 들어 있다.
      */
-    private String sggNameOf(String sggCd) {
-        List<Map<String, Object>> cached = cachedRegions;
-        if (cached == null || sggCd == null) {
+    private String sggNameOf(String propertyType, String sggCd) {
+        if (sggCd == null) {
             return null;
         }
-        for (Map<String, Object> row : cached) {
-            if (sggCd.equals(String.valueOf(row.get("sgg_cd")))) {
-                Object nm = row.get("sgg_nm");
-                return nm == null ? null : String.valueOf(nm);
+        for (String type : List.of(normType(propertyType), "apt")) {
+            List<Map<String, Object>> cached = cachedRegionsByType.get(type);
+            if (cached == null) {
+                continue;
+            }
+            for (Map<String, Object> row : cached) {
+                if (sggCd.equals(String.valueOf(row.get("sgg_cd")))) {
+                    Object nm = row.get("sgg_nm");
+                    return nm == null ? null : String.valueOf(nm);
+                }
             }
         }
         return null;
@@ -1441,10 +1361,9 @@ public class EstateService {
     private static final int COMPLEX_SEARCH_DEFAULT = 20;
     private static final int COMPLEX_SEARCH_MAX = 50;
 
-    private volatile List<ComplexEntry> cachedComplexIndex;
-    private volatile Instant complexIndexLoadedAt;
-    private final java.util.concurrent.atomic.AtomicBoolean complexIndexRefreshing =
-            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final Map<String, List<ComplexEntry>> cachedComplexIndexByType = new ConcurrentHashMap<>();
+    private final Map<String, Instant> complexIndexLoadedAtByType = new ConcurrentHashMap<>();
+    private final java.util.Set<String> complexIndexRefreshingTypes = ConcurrentHashMap.newKeySet();
 
     /**
      * 색인 한 줄. 검색할 때마다 이름을 다시 다듬지 않도록 **다듬은 이름을 미리 들고 있는다.**
@@ -1596,14 +1515,14 @@ public class EstateService {
      * 그다음 거래가 많은 순이다. 같은 이름의 단지가 많아(36,168 / 44,616) 응답에 시군구·읍면동을
      * 함께 담아 화면이 구분해 보여 준다.
      */
-    public List<Map<String, Object>> searchComplexes(String keyword, int limit) {
+    public List<Map<String, Object>> searchComplexes(String propertyType, String keyword, int limit) {
         String q = normalizeName(keyword);
         if (q.length() < 2) {
             return List.of();
         }
         int size = Math.max(1, Math.min(limit, COMPLEX_SEARCH_MAX));
 
-        List<ComplexEntry> index = complexIndex();
+        List<ComplexEntry> index = complexIndex(propertyType);
         List<ComplexEntry> hits = new ArrayList<>();
         for (ComplexEntry e : index) {
             if (matchRank(e, q) < NO_MATCH) {
@@ -1670,112 +1589,92 @@ public class EstateService {
      * 색인을 돌려준다. 기한이 지났으면 **가진 값을 바로 주고 갱신은 뒤에서** 한다
      * (지역 목록과 같은 방식) — 만료된 순간에 들어온 사람만 1초를 기다리는 일이 없게 한다.
      */
-    private List<ComplexEntry> complexIndex() {
-        List<ComplexEntry> cached = cachedComplexIndex;
-        Instant loadedAt = complexIndexLoadedAt;
+    private List<ComplexEntry> complexIndex(String propertyType) {
+        String type = normType(propertyType);
+        List<ComplexEntry> cached = cachedComplexIndexByType.get(type);
+        Instant loadedAt = complexIndexLoadedAtByType.get(type);
         boolean fresh = cached != null && loadedAt != null
                 && Instant.now().isBefore(loadedAt.plus(COMPLEX_INDEX_TTL));
         if (fresh) {
             return cached;
         }
         if (cached != null) {
-            refreshComplexIndexInBackground();
+            refreshComplexIndexInBackground(type);
             return cached;
         }
-        return loadComplexIndex();
+        return loadComplexIndex(type);
     }
 
-    private void refreshComplexIndexInBackground() {
-        if (!complexIndexRefreshing.compareAndSet(false, true)) {
+    private void refreshComplexIndexInBackground(String type) {
+        if (!complexIndexRefreshingTypes.add(type)) {
             return;
         }
         Thread worker = new Thread(() -> {
             try {
-                loadComplexIndex();
+                loadComplexIndex(type);
             } catch (Exception e) {
-                log.warn("단지 색인 갱신 실패 — 이전 값을 계속 사용한다: {}", e.getClass().getSimpleName());
+                log.warn("단지 색인 갱신 실패({}) — 이전 값을 계속 사용한다: {}", type, e.getClass().getSimpleName());
             } finally {
-                complexIndexRefreshing.set(false);
+                complexIndexRefreshingTypes.remove(type);
             }
-        }, "estate-complex-index-refresh");
+        }, "estate-complex-index-refresh-" + type);
         worker.setDaemon(true);
         worker.start();
     }
 
-    private synchronized List<ComplexEntry> loadComplexIndex() {
-        List<ComplexEntry> cached = cachedComplexIndex;
-        Instant loadedAt = complexIndexLoadedAt;
+    private synchronized List<ComplexEntry> loadComplexIndex(String type) {
+        List<ComplexEntry> cached = cachedComplexIndexByType.get(type);
+        Instant loadedAt = complexIndexLoadedAtByType.get(type);
         if (cached != null && loadedAt != null
                 && Instant.now().isBefore(loadedAt.plus(COMPLEX_INDEX_TTL))) {
             return cached;   // 기다리는 동안 다른 스레드가 이미 채웠다
         }
         long started = System.currentTimeMillis();
         List<ComplexEntry> built = new ArrayList<>();
-        for (Map<String, Object> row : mapper().selectComplexNameIndex()) {
+        for (Map<String, Object> row : mapper().selectComplexNameIndex(isOffi(type))) {
             built.add(new ComplexEntry(row));
         }
         List<ComplexEntry> fixed = java.util.Collections.unmodifiableList(built);
-        cachedComplexIndex = fixed;
-        complexIndexLoadedAt = Instant.now();
-        log.info("단지 검색 색인 적재: {}개 ({}ms)", fixed.size(), System.currentTimeMillis() - started);
+        cachedComplexIndexByType.put(type, fixed);
+        complexIndexLoadedAtByType.put(type, Instant.now());
+        log.info("단지 검색 색인 적재({}): {}개 ({}ms)", type, fixed.size(), System.currentTimeMillis() - started);
         return fixed;
     }
-    public List<Map<String, Object>> getComplexes(String sggCd, String umdNm, String keyword, int limit) {
-        /*
-          **읍면동·검색어 없이 시군구만 고른 호출만 담아 둔다**(2026-12-09). 그 형태가 화면이
-          지역을 고를 때마다 부르는 것이고(첫 화면 포함), 검색어까지 키로 삼으면 사람이 치는
-          글자 수만큼 캐시가 불어난다. 검색어가 붙은 호출은 이미 좁아져 빠르다.
-        */
+
+    public List<Map<String, Object>> getComplexes(
+            String propertyType, String sggCd, String umdNm, String keyword, int limit) {
+        String type = normType(propertyType);
+        boolean offi = isOffi(type);
         boolean plain = (umdNm == null || umdNm.isBlank()) && (keyword == null || keyword.isBlank());
         if (!plain) {
-            return new ArrayList<>(mapper().selectComplexes(sggCd, umdNm, keyword, limit));
+            return new ArrayList<>(mapper().selectComplexes(offi, sggCd, umdNm, keyword, limit));
         }
-        return cachedSggRows("cx:" + sggCd + ":" + limit,
-                () -> mapper().selectComplexes(sggCd, null, null, limit));
+        return cachedSggRows(type + ":cx:" + sggCd + ":" + limit,
+                () -> mapper().selectComplexes(offi, sggCd, null, null, limit));
     }
 
-    /**
-     * 단지 기본 정보 + 평형별 요약을 한 번에 돌려준다(화면이 둘을 함께 쓰기 때문).
-     *
-     * <p><b>매매가 없으면 전월세 표에서 만든다</b>(2026-11-17). 단지 표 44,616개 중
-     * <b>3,053개(6.8%)는 전월세 거래만 있다</b>(실측). 매매 표만 보고 비면 그 단지는
-     * "없는 단지"가 되어 상세가 <b>404</b> 였다 — 전국 검색으로 고를 수 있게 되자 바로 드러났다
-     * (예: 서대문구 연희동 덕운포레스트힐 `11410-3674`, 전월세 65건·매매 0건).
-     *
-     * <p>응답은 **키를 똑같이** 맞추고 어느 쪽에서 만들었는지만 `trade_available` 로 알린다
-     * (화면이 매매 탭을 먼저 펴지 않고 "매매 거래가 없다"고 적는 데 쓴다). 거래가 아예 없으면
-     * 그때는 빈 값을 돌려주고 컨트롤러가 404 로 답한다.
-     */
-    public Map<String, Object> getComplexDetail(String aptSeq, String umdNm) {
+    public Map<String, Object> getComplexDetail(String propertyType, String aptSeq, String umdNm) {
         EstateMapper mapper = mapper();
+        String type = normType(propertyType);
+        boolean offi = isOffi(type);
         String sggCd = sggCdOf(aptSeq);
-        Map<String, Object> summary = mapper.selectComplexSummary(sggCd, aptSeq, umdNm);
+        Map<String, Object> summary = mapper.selectComplexSummary(offi, sggCd, aptSeq, umdNm);
         boolean tradeAvailable = summary != null && !summary.isEmpty();
         if (!tradeAvailable) {
-            summary = mapper.selectComplexRentSummary(sggCd, aptSeq, umdNm);
+            summary = mapper.selectComplexRentSummary(offi, sggCd, aptSeq, umdNm);
             if (summary == null || summary.isEmpty()) {
                 return Map.of();
             }
         }
         Map<String, Object> result = new LinkedHashMap<>(summary);
-        /*
-          **시군구 이름을 함께 담는다**(2026-12-04). 상세 화면은 읍면동까지만 알고 있어
-          임장 보고서에 "반포동 20-43" 처럼 **시군구가 빠진 주소**가 찍혔다. 질의를 늘리지
-          않고 이미 메모리에 있는 지역 목록에서 찾아 붙인다(없으면 비워 둔다).
-        */
         result.put("sgg_cd", sggCd);
-        result.put("sgg_nm", sggNameOf(sggCd));
+        result.put("sgg_nm", sggNameOf(type, sggCd));
         result.put("trade_available", tradeAvailable);
-        /*
-          **단지 좌표를 함께 담는다**(2026-12-16, 단지까지 길찾기). 지도 핀이 아니라 목록 · 검색 ·
-          내 단지에서 연 상세는 좌표를 모른다. 좌표 표가 없거나 아직 못 받은 단지는 null 이고,
-          그때 화면은 길찾기 버튼을 그리지 않는다. 상세의 다른 값을 막지 않게 실패는 삼킨다.
-        */
         Object lon = null;
         Object lat = null;
-        if (complexTableReady()) {
+        if (complexTableReady(type)) {
             try {
-                Map<String, Object> point = mapper.selectComplexPoint(sggCd, aptSeq);
+                Map<String, Object> point = mapper.selectComplexPoint(offi, sggCd, aptSeq);
                 if (point != null) {
                     lon = point.get("lon");
                     lat = point.get("lat");
@@ -1789,37 +1688,38 @@ public class EstateService {
         result.put(
                 "areas",
                 tradeAvailable
-                        ? mapper.selectComplexAreas(sggCd, aptSeq, umdNm)
-                        : mapper.selectComplexRentAreas(sggCd, aptSeq, umdNm));
+                        ? mapper.selectComplexAreas(offi, sggCd, aptSeq, umdNm)
+                        : mapper.selectComplexRentAreas(offi, sggCd, aptSeq, umdNm));
         return result;
     }
 
     public List<Map<String, Object>> getComplexMonthly(
-            String aptSeq, String umdNm, Integer pyeong, Integer fromYm, Integer toYm) {
+            String propertyType, String aptSeq, String umdNm, Integer pyeong, Integer fromYm, Integer toYm) {
         return new ArrayList<>(
-                mapper().selectComplexMonthly(sggCdOf(aptSeq), aptSeq, umdNm, pyeong, fromYm, toYm));
+                mapper().selectComplexMonthly(isOffi(propertyType), sggCdOf(aptSeq), aptSeq, umdNm, pyeong, fromYm, toYm));
     }
 
     public List<Map<String, Object>> getComplexRentMonthly(
-            String aptSeq, String umdNm, Integer pyeong, Integer fromYm, Integer toYm) {
+            String propertyType, String aptSeq, String umdNm, Integer pyeong, Integer fromYm, Integer toYm) {
         return new ArrayList<>(
-                mapper().selectComplexRentMonthly(sggCdOf(aptSeq), aptSeq, umdNm, pyeong, fromYm, toYm));
+                mapper().selectComplexRentMonthly(isOffi(propertyType), sggCdOf(aptSeq), aptSeq, umdNm, pyeong, fromYm, toYm));
     }
 
     public List<Map<String, Object>> getComplexTrades(
-            String aptSeq, String umdNm, Integer pyeong, int limit) {
-        return new ArrayList<>(mapper().selectComplexTrades(sggCdOf(aptSeq), aptSeq, umdNm, pyeong, limit));
+            String propertyType, String aptSeq, String umdNm, Integer pyeong, int limit) {
+        return new ArrayList<>(mapper().selectComplexTrades(isOffi(propertyType), sggCdOf(aptSeq), aptSeq, umdNm, pyeong, limit));
     }
 
     /** 단지(평형) 전월세 거래 목록. 매매 목록과 같은 모양으로 화면이 쓴다. */
     public List<Map<String, Object>> getComplexRentTrades(
-            String aptSeq, String umdNm, Integer pyeong, int limit) {
-        return new ArrayList<>(mapper().selectComplexRentTrades(sggCdOf(aptSeq), aptSeq, umdNm, pyeong, limit));
+            String propertyType, String aptSeq, String umdNm, Integer pyeong, int limit) {
+        return new ArrayList<>(mapper().selectComplexRentTrades(isOffi(propertyType), sggCdOf(aptSeq), aptSeq, umdNm, pyeong, limit));
     }
 
     /** 지역별 평균 매매가 순위. 시도를 주면 그 시도 안에서만 순위를 낸다. */
-    public List<Map<String, Object>> getTradeRanking(String sidoCd, Integer fromYm, Integer toYm, int limit) {
-        return new ArrayList<>(mapper().selectTradeRanking(sidoCd, fromYm, toYm, limit));
+    public List<Map<String, Object>> getTradeRanking(
+            String propertyType, String sidoCd, Integer fromYm, Integer toYm, int limit) {
+        return new ArrayList<>(mapper().selectTradeRanking(isOffi(propertyType), sidoCd, fromYm, toYm, limit));
     }
 
     /** DB 접속 설정이 없을 때. 컨트롤러가 503 + NOT_CONFIGURED 로 바꿔 답한다. */
