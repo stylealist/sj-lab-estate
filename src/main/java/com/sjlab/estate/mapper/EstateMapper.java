@@ -16,7 +16,7 @@ import org.apache.ibatis.annotations.Param;
 public interface EstateMapper {
 
     /** 표의 대략적인 건수(통계 기반 추정치). 정확히 세면 2,100만 행에서 30초가 걸린다. */
-    Map<String, Object> selectRowEstimates(@Param("offi") boolean offi);
+    Map<String, Object> selectRowEstimates(@Param("type") String type);
 
     /**
      * 조회가 실제로 되는지 확인하는 probe.
@@ -37,26 +37,26 @@ public interface EstateMapper {
             @Param("dealMonth") int dealMonth);
 
     /** 거래가 있는 시군구 목록(코드 · 이름 · 건수). 시도 이름은 아래 조회로 따로 붙인다. */
-    List<Map<String, Object>> selectRegions(@Param("offi") boolean offi);
+    List<Map<String, Object>> selectRegions(@Param("type") String type);
 
     /** 시도 코드·이름(17행). 시군구 코드 앞 2자리로 이어 붙인다. */
     List<Map<String, Object>> selectSidoNames();
 
     /** 그 시군구 안에서 거래가 있는 읍면동 목록(이름 · 건수). */
-    List<Map<String, Object>> selectEmdList(@Param("offi") boolean offi, @Param("sggCd") String sggCd);
+    List<Map<String, Object>> selectEmdList(@Param("type") String type, @Param("sggCd") String sggCd);
 
     /** 매매 월별 추세 — 지역을 고르면 집계 뷰, 전국이면 원본에서 다시 합친다. */
     List<Map<String, Object>> selectTradeMonthlyBySgg(
-            @Param("offi") boolean offi,
+            @Param("type") String type,
             @Param("sggCd") String sggCd, @Param("fromYm") Integer fromYm, @Param("toYm") Integer toYm);
 
     List<Map<String, Object>> selectTradeMonthlyNationwide(
-            @Param("offi") boolean offi,
+            @Param("type") String type,
             @Param("fromYm") Integer fromYm, @Param("toYm") Integer toYm);
 
     /** 읍면동까지 좁힌 매매 추세(집계 뷰는 시군구 단위라 쓸 수 없다). */
     List<Map<String, Object>> selectTradeMonthlyByUmd(
-            @Param("offi") boolean offi,
+            @Param("type") String type,
             @Param("sggCd") String sggCd,
             @Param("umdNm") String umdNm,
             @Param("fromYm") Integer fromYm,
@@ -64,16 +64,16 @@ public interface EstateMapper {
 
     /** 전월세 월별 추세(전세 = 월세가 0). */
     List<Map<String, Object>> selectRentMonthlyBySgg(
-            @Param("offi") boolean offi,
+            @Param("type") String type,
             @Param("sggCd") String sggCd, @Param("fromYm") Integer fromYm, @Param("toYm") Integer toYm);
 
     List<Map<String, Object>> selectRentMonthlyNationwide(
-            @Param("offi") boolean offi,
+            @Param("type") String type,
             @Param("fromYm") Integer fromYm, @Param("toYm") Integer toYm);
 
     /** 읍면동까지 좁힌 전월세 추세. */
     List<Map<String, Object>> selectRentMonthlyByUmd(
-            @Param("offi") boolean offi,
+            @Param("type") String type,
             @Param("sggCd") String sggCd,
             @Param("umdNm") String umdNm,
             @Param("fromYm") Integer fromYm,
@@ -81,7 +81,7 @@ public interface EstateMapper {
 
     /** 매매 거래 목록(최근 계약일 순). */
     List<Map<String, Object>> selectTrades(
-            @Param("offi") boolean offi,
+            @Param("type") String type,
             @Param("sggCd") String sggCd,
             @Param("umdNm") String umdNm,
             @Param("fromYm") Integer fromYm,
@@ -106,29 +106,29 @@ public interface EstateMapper {
 
     /** 시군구별 평균가(기간 조건). */
     List<Map<String, Object>> selectRegionStatsSgg(
-            @Param("offi") boolean offi,
+            @Param("type") String type,
             @Param("sidoCd") String sidoCd, @Param("fromYm") Integer fromYm, @Param("toYm") Integer toYm);
 
     /** 시도별 평균가(기간 조건). 전국 전건을 읽어 느리다 — 서비스가 캐시한다. */
     List<Map<String, Object>> selectRegionStatsSido(
-            @Param("offi") boolean offi,
+            @Param("type") String type,
             @Param("fromYm") Integer fromYm, @Param("toYm") Integer toYm);
 
     /** 읍면동별 평균가(기간 조건). */
     List<Map<String, Object>> selectRegionStatsEmd(
-            @Param("offi") boolean offi,
+            @Param("type") String type,
             @Param("sggCd") String sggCd, @Param("fromYm") Integer fromYm, @Param("toYm") Integer toYm);
 
     // ── 지도 단지 핀 ─────────────────────────────────────────────────────
 
     /** 단지 마스터 표가 있는지(없으면 null). DDL 은 담당자가 실행하므로 없을 수 있다. */
-    String existsComplexTable(@Param("offi") boolean offi);
+    String existsComplexTable(@Param("type") String type);
 
     /** 좌표 수집 진행률(전체·받은 수·실패). */
-    Map<String, Object> selectComplexGeocodeStats(@Param("offi") boolean offi);
+    Map<String, Object> selectComplexGeocodeStats(@Param("type") String type);
 
     /** 테두리 컬럼이 있는지(없으면 null). 좌표 표보다 나중에 더해진 컬럼이다. */
-    String existsComplexBoundaryColumn(@Param("offi") boolean offi);
+    String existsComplexBoundaryColumn(@Param("type") String type);
 
     /** 지도 데이터(map 스키마)를 읽을 권한이 있는지. 없으면 편의시설 줄을 숨긴다. */
     String existsFacilityGrant();
@@ -165,7 +165,7 @@ public interface EstateMapper {
      * 버스정류장 20.6만 행을 전부 훑는다(실측에서 같은 결과가 나오는 것을 확인).
      */
     List<Map<String, Object>> selectNearbyFacilities(
-            @Param("offi") boolean offi,
+            @Param("type") String type,
             @Param("sggCd") String sggCd,
             @Param("aptSeq") String aptSeq,
             @Param("radius") int radius,
@@ -186,7 +186,7 @@ public interface EstateMapper {
      * 없으면 비교 대상이 null 이 되어 아무 시설이나 한 곳이 딸려 나온다.
      */
     List<Map<String, Object>> selectNearestFacilities(
-            @Param("offi") boolean offi,
+            @Param("type") String type,
             @Param("sggCd") String sggCd,
             @Param("aptSeq") String aptSeq,
             @Param("optional") java.util.List<String> optional);
@@ -205,12 +205,12 @@ public interface EstateMapper {
 
     /** 단지 한 곳의 좌표(WGS84). 지오코딩 전이면 null. 단지까지 길찾기의 도착점이다. */
     Map<String, Object> selectComplexPoint(
-            @Param("offi") boolean offi,
+            @Param("type") String type,
             @Param("sggCd") String sggCd, @Param("aptSeq") String aptSeq);
 
     /** 고른 단지 하나의 테두리(연속지적도 필지, EPSG:4326 GeoJSON). */
     Map<String, Object> selectComplexBoundary(
-            @Param("offi") boolean offi,
+            @Param("type") String type,
             @Param("sggCd") String sggCd, @Param("aptSeq") String aptSeq);
 
     /**
@@ -225,7 +225,7 @@ public interface EstateMapper {
      * 결과가 상한보다 적을 수 있다(실측: 상한 300 · 고른 300 · 내보낸 295).
      */
     java.util.Map<String, Object> selectComplexPins(
-            @Param("offi") boolean offi,
+            @Param("type") String type,
             @Param("minX") double minX,
             @Param("minY") double minY,
             @Param("maxX") double maxX,
@@ -252,10 +252,10 @@ public interface EstateMapper {
      * <p>이름 부분검색은 인덱스를 못 타 전수 조회가 된다(실측 944ms). 그래서 키를 쳐 넣을 때마다
      * DB 를 때리지 않고 서비스가 메모리에 색인을 두고 찾는다(6시간 캐시).
      */
-    List<Map<String, Object>> selectComplexNameIndex(@Param("offi") boolean offi);
+    List<Map<String, Object>> selectComplexNameIndex(@Param("type") String type);
     /** 지역 안의 단지 목록(거래 많은 순). 단지명 일부로 찾을 수 있다. */
     List<Map<String, Object>> selectComplexes(
-            @Param("offi") boolean offi,
+            @Param("type") String type,
             @Param("sggCd") String sggCd,
             @Param("umdNm") String umdNm,
             @Param("keyword") String keyword,
@@ -263,12 +263,12 @@ public interface EstateMapper {
 
     /** 단지 기본 정보(이름·주소·준공연도·거래 기간). */
     Map<String, Object> selectComplexSummary(
-            @Param("offi") boolean offi,
+            @Param("type") String type,
             @Param("sggCd") String sggCd, @Param("aptSeq") String aptSeq, @Param("umdNm") String umdNm);
 
     /** 평형별 요약(건수·평균·면적 범위 + 그 평형의 가장 최근 거래). 평형은 **전용면적** 기준. */
     List<Map<String, Object>> selectComplexAreas(
-            @Param("offi") boolean offi,
+            @Param("type") String type,
             @Param("sggCd") String sggCd, @Param("aptSeq") String aptSeq, @Param("umdNm") String umdNm);
 
     /**
@@ -278,17 +278,17 @@ public interface EstateMapper {
      * 단지는 "없는 단지"가 되어 상세가 404 였다 — 전국 검색에서 고를 수 있게 되며 드러났다.
      */
     Map<String, Object> selectComplexRentSummary(
-            @Param("offi") boolean offi,
+            @Param("type") String type,
             @Param("sggCd") String sggCd, @Param("aptSeq") String aptSeq, @Param("umdNm") String umdNm);
 
     /** 매매 거래가 없는 단지의 평형 목록(전월세 표에서). 키는 {@link #selectComplexAreas} 와 맞춘다. */
     List<Map<String, Object>> selectComplexRentAreas(
-            @Param("offi") boolean offi,
+            @Param("type") String type,
             @Param("sggCd") String sggCd, @Param("aptSeq") String aptSeq, @Param("umdNm") String umdNm);
 
     /** 단지(평형) 월별 매매 추세. */
     List<Map<String, Object>> selectComplexMonthly(
-            @Param("offi") boolean offi,
+            @Param("type") String type,
             @Param("sggCd") String sggCd,
             @Param("aptSeq") String aptSeq,
             @Param("umdNm") String umdNm,
@@ -298,7 +298,7 @@ public interface EstateMapper {
 
     /** 단지(평형) 월별 전월세. */
     List<Map<String, Object>> selectComplexRentMonthly(
-            @Param("offi") boolean offi,
+            @Param("type") String type,
             @Param("sggCd") String sggCd,
             @Param("aptSeq") String aptSeq,
             @Param("umdNm") String umdNm,
@@ -308,7 +308,7 @@ public interface EstateMapper {
 
     /** 단지(평형) 최근 거래 목록. */
     List<Map<String, Object>> selectComplexTrades(
-            @Param("offi") boolean offi,
+            @Param("type") String type,
             @Param("sggCd") String sggCd,
             @Param("aptSeq") String aptSeq,
             @Param("umdNm") String umdNm,
@@ -317,7 +317,7 @@ public interface EstateMapper {
 
     /** 단지(평형) 전월세 거래 목록. */
     List<Map<String, Object>> selectComplexRentTrades(
-            @Param("offi") boolean offi,
+            @Param("type") String type,
             @Param("sggCd") String sggCd,
             @Param("aptSeq") String aptSeq,
             @Param("umdNm") String umdNm,
@@ -326,7 +326,7 @@ public interface EstateMapper {
 
     /** 지역별 평균 매매가 순위(거래 10건 이상인 지역만). */
     List<Map<String, Object>> selectTradeRanking(
-            @Param("offi") boolean offi,
+            @Param("type") String type,
             @Param("sidoCd") String sidoCd,
             @Param("fromYm") Integer fromYm,
             @Param("toYm") Integer toYm,

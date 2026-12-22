@@ -579,12 +579,13 @@ public class MemberService {
                 "select f.apt_seq, f.property_type, f.sgg_cd,"
                         // **이름은 단지 표로 보완한다**(2026-11-26). 담을 때 이름을 안 보낸 경로가
                         // 있으면 목록에 `11650-3500` 같은 키가 그대로 찍힌다(사용자 지적).
-                        + "       coalesce(f.umd_nm, c.umd_nm, oc.umd_nm) as umd_nm,"
-                        + "       coalesce(f.apt_nm, c.apt_nm, oc.offi_nm) as apt_nm, f.seen_deal_ymd,"
+                        + "       coalesce(f.umd_nm, c.umd_nm, oc.umd_nm, rc.umd_nm, ge.emd_nm) as umd_nm,"
+                        + "       coalesce(f.apt_nm, c.apt_nm, oc.offi_nm, rc.mhouse_nm, case when ge.emd_nm is not null then ge.emd_nm || ' 단독·다가구' end) as apt_nm, f.seen_deal_ymd,"
                         + "       to_char(f.reg_date, 'YYYY-MM-DD HH24:MI:SS') as reg_date,"
                         + "       n.note,"
-                        + "       coalesce(c.lon, oc.lon) as lon, coalesce(c.lat, oc.lat) as lat,"
-                        + "       coalesce(c.build_year, oc.build_year) as build_year,"
+                        + "       coalesce(c.lon, oc.lon, rc.lon, ST_X(ST_PointOnSurface(ge.geom))) as lon,"
+                        + "       coalesce(c.lat, oc.lat, rc.lat, ST_Y(ST_PointOnSurface(ge.geom))) as lat,"
+                        + "       coalesce(c.build_year, oc.build_year, rc.build_year) as build_year,"
                         + "       coalesce(tl.ymd, 0)      as trade_last_ymd,"
                         + "       coalesce(t.new_count, 0) as trade_new_count,"
                         + "       tl.amount                as trade_last_amount,"
@@ -597,6 +598,8 @@ public class MemberService {
                         + "    on n.username = f.username and n.apt_seq = f.apt_seq"
                         + "  left join estate.apt_complex c on c.apt_seq = f.apt_seq"
                         + "  left join estate.offi_complex oc on oc.offi_seq = f.apt_seq"
+                        + "  left join estate.rh_complex rc on rc.rh_seq = f.apt_seq"
+                        + "  left join public.g_emd ge on f.apt_seq like '_____-S%' and ge.emd_cd = substring(f.apt_seq from 8)"
                         + "  left join lateral (" + latestDeal("apt_trade", "x.deal_amount", "") + ") tl on true"
                         + "  left join lateral ("
                         + "       select count(*) filter ("
@@ -756,11 +759,20 @@ public class MemberService {
             return false;
         }
         String sggCd = sggCdOf(aptSeq);
-        List<Map<String, Object>> rows = "offi".equals(propertyType)
-                ? jdbc().queryForList(
-                        "select offi_nm as apt_nm, umd_nm from estate.offi_complex where offi_seq = ?", aptSeq)
-                : jdbc().queryForList(
-                        "select apt_nm, umd_nm from estate.apt_complex where apt_seq = ?", aptSeq);
+        List<Map<String, Object>> rows;
+        if ("offi".equals(propertyType) || (aptSeq != null && aptSeq.contains("-O"))) {
+            rows = jdbc().queryForList(
+                    "select offi_nm as apt_nm, umd_nm from estate.offi_complex where offi_seq = ?", aptSeq);
+        } else if (aptSeq != null && aptSeq.contains("-S")) {
+            rows = jdbc().queryForList(
+                    "select emd_nm || ' 단독·다가구' as apt_nm, emd_nm as umd_nm from public.g_emd where emd_cd = substring(? from 8)", aptSeq);
+        } else if ("rh".equals(propertyType) || "villa".equals(propertyType) || (aptSeq != null && aptSeq.contains("-R"))) {
+            rows = jdbc().queryForList(
+                    "select mhouse_nm as apt_nm, umd_nm from estate.rh_complex where rh_seq = ?", aptSeq);
+        } else {
+            rows = jdbc().queryForList(
+                    "select apt_nm, umd_nm from estate.apt_complex where apt_seq = ?", aptSeq);
+        }
         String aptNm = rows.isEmpty() ? null : (String) rows.get(0).get("apt_nm");
         String umdNm = rows.isEmpty() ? null : (String) rows.get(0).get("umd_nm");
         addFavorite(username, propertyType == null ? "apt" : propertyType, aptSeq, umdNm, aptNm);
@@ -1027,8 +1039,8 @@ public class MemberService {
         String sql =
                 "select * from ("
                         + "select f.username, f.apt_seq,"
-                        + "       coalesce(f.apt_nm, c.apt_nm, oc.offi_nm) as apt_nm,"
-                        + "       coalesce(f.umd_nm, c.umd_nm, oc.umd_nm) as umd_nm,"
+                        + "       coalesce(f.apt_nm, c.apt_nm, oc.offi_nm, rc.mhouse_nm) as apt_nm,"
+                        + "       coalesce(f.umd_nm, c.umd_nm, oc.umd_nm, rc.umd_nm) as umd_nm,"
                         + "       greatest(coalesce(f.deal_notified_ymd, 0),"
                         + "                coalesce(f.seen_deal_ymd, 0)) as base_ymd,"
                         + "       coalesce((t.latest)[1], 0) as trade_ymd,"
@@ -1043,6 +1055,8 @@ public class MemberService {
                         + "    on k.username = f.username and k.enabled and k.notify_new_deal"
                         + "  left join estate.apt_complex c on c.apt_seq = f.apt_seq"
                         + "  left join estate.offi_complex oc on oc.offi_seq = f.apt_seq"
+                        + "  left join estate.rh_complex rc on rc.rh_seq = f.apt_seq"
+                        + "  left join public.g_emd ge on f.apt_seq like '_____-S%' and ge.emd_cd = substring(f.apt_seq from 8)"
                         + "  left join lateral ("
                         + "       select array[(x.deal_year * 10000 + x.deal_month * 100"
                         + "                         + x.deal_day)::numeric, x.deal_amount::numeric,"
@@ -1202,13 +1216,16 @@ public class MemberService {
                 // 좌표는 "지도에서 보기" 용이다(2026-11-25) — listFavorites 의 설명 참고
                 "select v.apt_seq, v.property_type, v.sgg_cd,"
                         // 이름이 비어 있으면 단지 표로 채운다 — listFavorites 와 같은 이유
-                        + "       coalesce(v.umd_nm, c.umd_nm, oc.umd_nm) as umd_nm,"
-                        + "       coalesce(v.apt_nm, c.apt_nm, oc.offi_nm) as apt_nm,"
-                        + "       coalesce(c.lon, oc.lon) as lon, coalesce(c.lat, oc.lat) as lat,"
+                        + "       coalesce(v.umd_nm, c.umd_nm, oc.umd_nm, rc.umd_nm, ge.emd_nm) as umd_nm,"
+                        + "       coalesce(v.apt_nm, c.apt_nm, oc.offi_nm, rc.mhouse_nm, case when ge.emd_nm is not null then ge.emd_nm || ' 단독·다가구' end) as apt_nm,"
+                        + "       coalesce(c.lon, oc.lon, rc.lon, ST_X(ST_PointOnSurface(ge.geom))) as lon,"
+                        + "       coalesce(c.lat, oc.lat, rc.lat, ST_Y(ST_PointOnSurface(ge.geom))) as lat,"
                         + "       to_char(v.viewed_at, 'YYYY-MM-DD HH24:MI:SS') as viewed_at"
                         + "  from member.estate_recent v"
                         + "  left join estate.apt_complex c on c.apt_seq = v.apt_seq"
                         + "  left join estate.offi_complex oc on oc.offi_seq = v.apt_seq"
+                        + "  left join estate.rh_complex rc on rc.rh_seq = v.apt_seq"
+                        + "  left join public.g_emd ge on v.apt_seq like '_____-S%' and ge.emd_cd = substring(v.apt_seq from 8)"
                         + " where v.username = ?"
                         + " order by v.viewed_at desc"
                         + " limit " + RECENT_KEEP,
@@ -1264,11 +1281,11 @@ public class MemberService {
                 // 좌표도 같은 조인에서 가져온다(2026-11-25, "지도에서 보기").
                 "select n.apt_seq, n.property_type, n.note,"
                         + "       to_char(n.update_at, 'YYYY-MM-DD HH24:MI:SS') as update_at,"
-                        + "       coalesce(f.apt_nm, r.apt_nm, c.apt_nm, oc.offi_nm) as apt_nm,"
-                        + "       coalesce(f.umd_nm, r.umd_nm, c.umd_nm, oc.umd_nm) as umd_nm,"
-                        + "       coalesce(f.sgg_cd, r.sgg_cd, c.sgg_cd, oc.sgg_cd) as sgg_cd,"
+                        + "       coalesce(f.apt_nm, r.apt_nm, c.apt_nm, oc.offi_nm, rc.mhouse_nm) as apt_nm,"
+                        + "       coalesce(f.umd_nm, r.umd_nm, c.umd_nm, oc.umd_nm, rc.umd_nm) as umd_nm,"
+                        + "       coalesce(f.sgg_cd, r.sgg_cd, c.sgg_cd, oc.sgg_cd, rc.sgg_cd) as sgg_cd,"
                         + "       (f.apt_seq is not null) as favorite,"
-                        + "       coalesce(c.lon, oc.lon) as lon, coalesce(c.lat, oc.lat) as lat"
+                        + "       coalesce(c.lon, oc.lon, rc.lon) as lon, coalesce(c.lat, oc.lat, rc.lat) as lat"
                         + "  from member.estate_note n"
                         + "  left join member.estate_favorite f"
                         + "    on f.username = n.username and f.apt_seq = n.apt_seq"
@@ -1276,6 +1293,7 @@ public class MemberService {
                         + "    on r.username = n.username and r.apt_seq = n.apt_seq"
                         + "  left join estate.apt_complex c on c.apt_seq = n.apt_seq"
                         + "  left join estate.offi_complex oc on oc.offi_seq = n.apt_seq"
+                        + "  left join estate.rh_complex rc on rc.rh_seq = n.apt_seq"
                         + " where n.username = ?"
                         + " order by n.update_at desc"
                         + " limit 200",
@@ -1558,11 +1576,11 @@ public class MemberService {
         List<Map<String, Object>> rows = jdbc().queryForList(
                 "select " + reviewColumns() + ","
                         + fileCounts
-                        + "       coalesce(f.apt_nm, r.apt_nm, c.apt_nm, oc.offi_nm) as apt_nm,"
-                        + "       coalesce(f.umd_nm, r.umd_nm, c.umd_nm, oc.umd_nm) as umd_nm,"
-                        + "       coalesce(f.sgg_cd, r.sgg_cd, c.sgg_cd, oc.sgg_cd) as sgg_cd,"
+                        + "       coalesce(f.apt_nm, r.apt_nm, c.apt_nm, oc.offi_nm, rc.mhouse_nm) as apt_nm,"
+                        + "       coalesce(f.umd_nm, r.umd_nm, c.umd_nm, oc.umd_nm, rc.umd_nm) as umd_nm,"
+                        + "       coalesce(f.sgg_cd, r.sgg_cd, c.sgg_cd, oc.sgg_cd, rc.sgg_cd) as sgg_cd,"
                         + "       (f.apt_seq is not null) as favorite,"
-                        + "       coalesce(c.lon, oc.lon) as lon, coalesce(c.lat, oc.lat) as lat"
+                        + "       coalesce(c.lon, oc.lon, rc.lon) as lon, coalesce(c.lat, oc.lat, rc.lat) as lat"
                         + askingRefSelect()
                         + "  from member.estate_review v"
                         + askingRefJoin()
@@ -1572,6 +1590,7 @@ public class MemberService {
                         + "    on r.username = v.username and r.apt_seq = v.apt_seq"
                         + "  left join estate.apt_complex c on c.apt_seq = v.apt_seq"
                         + "  left join estate.offi_complex oc on oc.offi_seq = v.apt_seq"
+                        + "  left join estate.rh_complex rc on rc.rh_seq = v.apt_seq"
                         + " where v.username = ?"
                         + " order by v.update_at desc"
                         + " limit 200",
@@ -1982,11 +2001,11 @@ public class MemberService {
                         + "       to_char(p.plan_date, 'YYYY-MM-DD') as plan_date,"
                         + "       p.plan_time, p.plan_status, p.memo, " + planNotifyExpr("p") + ","
                         + "       to_char(p.update_at, 'YYYY-MM-DD HH24:MI:SS') as update_at,"
-                        + "       coalesce(f.apt_nm, r.apt_nm, c.apt_nm, oc.offi_nm) as apt_nm,"
-                        + "       coalesce(f.umd_nm, r.umd_nm, c.umd_nm, oc.umd_nm) as umd_nm,"
-                        + "       coalesce(f.sgg_cd, r.sgg_cd, c.sgg_cd, oc.sgg_cd) as sgg_cd,"
+                        + "       coalesce(f.apt_nm, r.apt_nm, c.apt_nm, oc.offi_nm, rc.mhouse_nm) as apt_nm,"
+                        + "       coalesce(f.umd_nm, r.umd_nm, c.umd_nm, oc.umd_nm, rc.umd_nm) as umd_nm,"
+                        + "       coalesce(f.sgg_cd, r.sgg_cd, c.sgg_cd, oc.sgg_cd, rc.sgg_cd) as sgg_cd,"
                         + "       (f.apt_seq is not null) as favorite,"
-                        + "       coalesce(c.lon, oc.lon) as lon, coalesce(c.lat, oc.lat) as lat"
+                        + "       coalesce(c.lon, oc.lon, rc.lon) as lon, coalesce(c.lat, oc.lat, rc.lat) as lat"
                         + "  from member.estate_visit_plan p"
                         + "  left join member.estate_favorite f"
                         + "    on f.username = p.username and f.apt_seq = p.apt_seq"
@@ -1994,6 +2013,7 @@ public class MemberService {
                         + "    on r.username = p.username and r.apt_seq = p.apt_seq"
                         + "  left join estate.apt_complex c on c.apt_seq = p.apt_seq"
                         + "  left join estate.offi_complex oc on oc.offi_seq = p.apt_seq"
+                        + "  left join estate.rh_complex rc on rc.rh_seq = p.apt_seq"
                         + " where p.username = ?");
         List<Object> args = new ArrayList<>();
         args.add(username);
@@ -2235,7 +2255,7 @@ public class MemberService {
         return jdbc().queryForList(
                 "select p.plan_id, p.username, p.apt_seq, p.memo, p.plan_time,"
                         + "       to_char(p.plan_date, 'YYYY-MM-DD') as plan_date,"
-                        + "       coalesce(f.apt_nm, r.apt_nm, c.apt_nm, oc.offi_nm, p.apt_seq) as apt_nm"
+                        + "       coalesce(f.apt_nm, r.apt_nm, c.apt_nm, oc.offi_nm, rc.mhouse_nm, p.apt_seq) as apt_nm"
                         + "  from member.estate_visit_plan p"
                         + "  join member.estate_kakao k"
                         + "    on k.username = p.username and k.enabled = true"
@@ -2245,6 +2265,7 @@ public class MemberService {
                         + "    on r.username = p.username and r.apt_seq = p.apt_seq"
                         + "  left join estate.apt_complex c on c.apt_seq = p.apt_seq"
                         + "  left join estate.offi_complex oc on oc.offi_seq = p.apt_seq"
+                        + "  left join estate.rh_complex rc on rc.rh_seq = p.apt_seq"
                         + " where p.plan_status = 'PLANNED'"
                         + "   and p.notify_kakao = true"
                         + "   and p.kakao_notified_at is null"

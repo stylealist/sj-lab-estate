@@ -35,30 +35,72 @@ public class EstateService {
     private static final String RENT_TABLE = "estate.apt_rent";
     private static final String OFFI_TRADE_TABLE = "estate.offi_trade";
     private static final String OFFI_RENT_TABLE = "estate.offi_rent";
+    private static final String RH_TRADE_TABLE = "estate.rh_trade";
+    private static final String RH_RENT_TABLE = "estate.rh_rent";
+    private static final String SH_TRADE_TABLE = "estate.sh_trade";
+    private static final String SH_RENT_TABLE = "estate.sh_rent";
 
     /**
      * 매물 종류와 서비스 여부. 표를 만들고 수집을 붙이면 이 값을 바꾼다 — 화면
      * (sj-lab-estate-web)의 PROPERTY_TYPES 와 id 가 같아야 한다.
+     *
+     * <p>{@code villa} 는 연립·다세대({@code rh})와 단독·다가구({@code sh})를 한 탭으로 묶어 보여 준다.
+     * 세부 필터용 {@code rh}·{@code sh} 경로도 함께 열어 둔다.
      */
     public static final List<Map<String, Object>> PROPERTY_TYPES = List.of(
             propertyType("apt", "아파트", true),
             propertyType("offi", "오피스텔", true),
-            propertyType("villa", "빌라 · 다가구", false));
-
-    private static boolean isOffi(String propertyType) {
-        return "offi".equals(propertyType);
-    }
+            propertyType("villa", "빌라 · 다가구", true));
 
     private static String normType(String propertyType) {
-        return isOffi(propertyType) ? "offi" : "apt";
+        if ("offi".equals(propertyType)) {
+            return "offi";
+        }
+        if ("villa".equals(propertyType)) {
+            return "villa";
+        }
+        if ("rh".equals(propertyType)) {
+            return "rh";
+        }
+        if ("sh".equals(propertyType)) {
+            return "sh";
+        }
+        return "apt";
+    }
+
+    /** 단지 키 접두(-O / -R / -S)를 우선해 실제 대상 표 종류를 정한다. */
+    private static String resolveComplexType(String propertyType, String aptSeq) {
+        if (aptSeq != null) {
+            if (aptSeq.contains("-S")) {
+                return "sh";
+            }
+            if (aptSeq.contains("-R")) {
+                return "rh";
+            }
+            if (aptSeq.contains("-O")) {
+                return "offi";
+            }
+        }
+        String norm = normType(propertyType);
+        return "villa".equals(norm) ? "rh" : norm;
     }
 
     private static String tradeTable(String propertyType) {
-        return isOffi(propertyType) ? OFFI_TRADE_TABLE : TRADE_TABLE;
+        return switch (normType(propertyType)) {
+            case "offi" -> OFFI_TRADE_TABLE;
+            case "rh", "villa" -> RH_TRADE_TABLE;
+            case "sh" -> SH_TRADE_TABLE;
+            default -> TRADE_TABLE;
+        };
     }
 
     private static String rentTable(String propertyType) {
-        return isOffi(propertyType) ? OFFI_RENT_TABLE : RENT_TABLE;
+        return switch (normType(propertyType)) {
+            case "offi" -> OFFI_RENT_TABLE;
+            case "rh", "villa" -> RH_RENT_TABLE;
+            case "sh" -> SH_RENT_TABLE;
+            default -> RENT_TABLE;
+        };
     }
 
     private static final Logger log = LoggerFactory.getLogger(EstateService.class);
@@ -163,12 +205,18 @@ public class EstateService {
         return PROPERTY_TYPES;
     }
 
-    /** 종류 정보. 모르는 종류면 빈 Map. */
+    /** 종류 정보. 모르는 종류면 빈 Map. rh/sh 세부 종류도 함께 허용한다. */
     public Map<String, Object> findPropertyType(String id) {
         for (Map<String, Object> item : PROPERTY_TYPES) {
             if (item.get("id").equals(id)) {
                 return item;
             }
+        }
+        if ("rh".equals(id)) {
+            return propertyType("rh", "빌라 · 연립", true);
+        }
+        if ("sh".equals(id)) {
+            return propertyType("sh", "단독 · 다가구", true);
         }
         return Map.of();
     }
@@ -226,11 +274,26 @@ public class EstateService {
     }
 
     private Map<String, Object> loadMeta(String type) {
+        String norm = normType(type);
+        if ("villa".equals(norm)) {
+            Map<String, Object> rh = getMeta("rh");
+            Map<String, Object> sh = getMeta("sh");
+            Map<String, Object> merged = new LinkedHashMap<>();
+            merged.put("trade_rows", asLong(rh.get("trade_rows")) + asLong(sh.get("trade_rows")));
+            merged.put("rent_rows", asLong(rh.get("rent_rows")) + asLong(sh.get("rent_rows")));
+            merged.put("trade_last_load", maxObject(rh.get("trade_last_load"), sh.get("trade_last_load")));
+            merged.put("trade_from_ym", minInt(rh.get("trade_from_ym"), sh.get("trade_from_ym")));
+            merged.put("trade_to_ym", maxInt(rh.get("trade_to_ym"), sh.get("trade_to_ym")));
+            merged.put("rent_from_ym", minInt(rh.get("rent_from_ym"), sh.get("rent_from_ym")));
+            merged.put("rent_to_ym", maxInt(rh.get("rent_to_ym"), sh.get("rent_to_ym")));
+            merged.put("trade_sgg_count", null);
+            merged.put("rows_estimated", true);
+            return merged;
+        }
         EstateMapper mapper = mapper();
-        boolean offi = isOffi(type);
-        String tTable = tradeTable(type);
-        String rTable = rentTable(type);
-        Map<String, Object> meta = new LinkedHashMap<>(mapper.selectRowEstimates(offi));
+        String tTable = tradeTable(norm);
+        String rTable = rentTable(norm);
+        Map<String, Object> meta = new LinkedHashMap<>(mapper.selectRowEstimates(norm));
 
         Integer tradeFrom = periodBound(mapper, tTable, false);
         Integer tradeTo = periodBound(mapper, tTable, true);
@@ -245,6 +308,28 @@ public class EstateService {
         meta.put("trade_sgg_count", null);
         meta.put("rows_estimated", true);
         return meta;
+    }
+
+    private static Integer minInt(Object a, Object b) {
+        Integer ia = a instanceof Number n ? n.intValue() : null;
+        Integer ib = b instanceof Number n ? n.intValue() : null;
+        if (ia == null) return ib;
+        if (ib == null) return ia;
+        return Math.min(ia, ib);
+    }
+
+    private static Integer maxInt(Object a, Object b) {
+        Integer ia = a instanceof Number n ? n.intValue() : null;
+        Integer ib = b instanceof Number n ? n.intValue() : null;
+        if (ia == null) return ib;
+        if (ib == null) return ia;
+        return Math.max(ia, ib);
+    }
+
+    private static Object maxObject(Object a, Object b) {
+        if (a == null) return b;
+        if (b == null) return a;
+        return String.valueOf(a).compareTo(String.valueOf(b)) >= 0 ? a : b;
     }
 
     private Integer periodBound(EstateMapper mapper, String table, boolean desc) {
@@ -315,7 +400,7 @@ public class EstateService {
     /** 시군구 건수 + 시도 이름을 합쳐 캐시에 넣는다. */
     private List<Map<String, Object>> loadRegions(String type) {
         EstateMapper mapper = mapper();
-        List<Map<String, Object>> rows = mapper.selectRegions(isOffi(type));
+        List<Map<String, Object>> rows = mapper.selectRegions(normType(type));
 
         // 시도 이름은 17행짜리 표에서 따로 읽어 코드 앞 2자리로 붙인다
         // (이 조인을 무거운 집계 쿼리에 넣으면 5.1초 → 19.7초가 된다. 2026-10-13 실측)
@@ -367,7 +452,7 @@ public class EstateService {
     @EventListener(ApplicationReadyEvent.class)
     public void warmUpComplexIndex() {
         Thread worker = new Thread(() -> {
-            for (String type : List.of("apt", "offi")) {
+            for (String type : List.of("apt", "offi", "sh", "rh")) {
                 try {
                     long started = System.currentTimeMillis();
                     int count = complexIndex(type).size();
@@ -495,7 +580,7 @@ public class EstateService {
             int toYm = period[1];
             long started = System.currentTimeMillis();
             sidoStatsCache.put("apt:sido:" + fromYm + "-" + toYm,
-                    mapper().selectRegionStatsSido(false, fromYm, toYm));
+                    mapper().selectRegionStatsSido("apt", fromYm, toYm));
             log.info("전국 시도 집계 예열 완료: {}~{} ({}ms)", fromYm, toYm,
                     System.currentTimeMillis() - started);
         } catch (RuntimeException e) {
@@ -534,8 +619,8 @@ public class EstateService {
 
     private static final long SGG_LIST_TTL_MS = 6L * 60 * 60 * 1000;
 
-    /** 시군구 251개 × 두 종류를 담고도 남는다(넘치면 통째로 비운다). */
-    private static final int SGG_LIST_CACHE_MAX = 600;
+    /** 시군구 251개 × 네 종류를 담고도 남는다(넘치면 통째로 비운다). */
+    private static final int SGG_LIST_CACHE_MAX = 1500;
 
     private final java.util.Map<String, CachedRows> sggListCache =
             new java.util.concurrent.ConcurrentHashMap<>();
@@ -585,41 +670,41 @@ public class EstateService {
      */
     public List<Map<String, Object>> getEmdList(String propertyType, String sggCd) {
         String type = normType(propertyType);
-        return cachedSggRows(type + ":emd:" + sggCd, () -> mapper().selectEmdList(isOffi(type), sggCd));
+        return cachedSggRows(type + ":emd:" + sggCd, () -> mapper().selectEmdList(type, sggCd));
     }
 
     public List<Map<String, Object>> getTradeMonthly(
             String propertyType, String sggCd, String umdNm, Integer fromYm, Integer toYm) {
         EstateMapper mapper = mapper();
-        boolean offi = isOffi(propertyType);
+        String type = normType(propertyType);
         boolean hasSgg = sggCd != null && !sggCd.isBlank();
         if (hasSgg && umdNm != null && !umdNm.isBlank()) {
-            return mapper.selectTradeMonthlyByUmd(offi, sggCd, umdNm, fromYm, toYm);
+            return mapper.selectTradeMonthlyByUmd(type, sggCd, umdNm, fromYm, toYm);
         }
         if (hasSgg) {
-            return mapper.selectTradeMonthlyBySgg(offi, sggCd, fromYm, toYm);
+            return mapper.selectTradeMonthlyBySgg(type, sggCd, fromYm, toYm);
         }
-        return mapper.selectTradeMonthlyNationwide(offi, fromYm, toYm);
+        return mapper.selectTradeMonthlyNationwide(type, fromYm, toYm);
     }
 
     /** 전월세 월별 추세. 범위에 따라 읽는 곳이 다르다(매매와 같은 규칙). */
     public List<Map<String, Object>> getRentMonthly(
             String propertyType, String sggCd, String umdNm, Integer fromYm, Integer toYm) {
         EstateMapper mapper = mapper();
-        boolean offi = isOffi(propertyType);
+        String type = normType(propertyType);
         boolean hasSgg = sggCd != null && !sggCd.isBlank();
         if (hasSgg && umdNm != null && !umdNm.isBlank()) {
-            return mapper.selectRentMonthlyByUmd(offi, sggCd, umdNm, fromYm, toYm);
+            return mapper.selectRentMonthlyByUmd(type, sggCd, umdNm, fromYm, toYm);
         }
         if (hasSgg) {
-            return mapper.selectRentMonthlyBySgg(offi, sggCd, fromYm, toYm);
+            return mapper.selectRentMonthlyBySgg(type, sggCd, fromYm, toYm);
         }
-        return mapper.selectRentMonthlyNationwide(offi, fromYm, toYm);
+        return mapper.selectRentMonthlyNationwide(type, fromYm, toYm);
     }
 
     public List<Map<String, Object>> getTrades(
             String propertyType, String sggCd, String umdNm, Integer fromYm, Integer toYm, String aptNm, int limit) {
-        return new ArrayList<>(mapper().selectTrades(isOffi(propertyType), sggCd, umdNm, fromYm, toYm, aptNm, limit));
+        return new ArrayList<>(mapper().selectTrades(normType(propertyType), sggCd, umdNm, fromYm, toYm, aptNm, limit));
     }
 
     // ── 지도 ────────────────────────────────────────────────────────────
@@ -727,7 +812,7 @@ public class EstateService {
         Thread worker = new Thread(() -> {
             try {
                 long started = System.currentTimeMillis();
-                List<Map<String, Object>> stats = mapper().selectRegionStatsSido(isOffi(type), fromYm, toYm);
+                List<Map<String, Object>> stats = mapper().selectRegionStatsSido(type, fromYm, toYm);
                 sidoStatsCache.put(key, stats);
                 log.info("전국 시도 집계 완료: {} ({}ms)", key, System.currentTimeMillis() - started);
             } catch (RuntimeException e) {
@@ -754,7 +839,7 @@ public class EstateService {
                 "sgg:" + (hasSido ? sidoCd : "ALL"),
                 key -> mapper().selectBoundarySgg(hasSido ? sidoCd : null, tolerance));
         List<Map<String, Object>> stats =
-                mapper().selectRegionStatsSgg(isOffi(type), hasSido ? sidoCd : null, fromYm, toYm);
+                mapper().selectRegionStatsSgg(type, hasSido ? sidoCd : null, fromYm, toYm);
         String json = toFeatureCollection(boundaries, stats, "sgg");
         mapJsonCache.put(cacheKey, new CachedJson(json));
         return json;
@@ -770,7 +855,7 @@ public class EstateService {
         }
         List<Map<String, Object>> boundaries = boundaryCache.computeIfAbsent(
                 "emd:" + sggCd, key -> mapper().selectBoundaryEmd(sggCd, TOLERANCE_EMD));
-        List<Map<String, Object>> stats = mapper().selectRegionStatsEmd(isOffi(type), sggCd, fromYm, toYm);
+        List<Map<String, Object>> stats = mapper().selectRegionStatsEmd(type, sggCd, fromYm, toYm);
         String json = toFeatureCollection(boundaries, stats, "emd");
         mapJsonCache.put(cacheKey, new CachedJson(json));
         return json;
@@ -806,13 +891,16 @@ public class EstateService {
 
     private boolean complexTableReady(String propertyType) {
         String type = normType(propertyType);
+        if ("villa".equals(type)) {
+            return complexTableReady("rh") || complexTableReady("sh");
+        }
         if (Boolean.TRUE.equals(complexTableExistsByType.get(type))) {
             return true;
         }
         long now = System.currentTimeMillis();
         if (now - complexTableCheckedAtByType.getOrDefault(type, 0L) > 60_000L) {
             try {
-                boolean exists = mapper().existsComplexTable(isOffi(type)) != null;
+                boolean exists = mapper().existsComplexTable(type) != null;
                 complexTableExistsByType.put(type, exists);
             } catch (RuntimeException e) {
                 log.info("단지 표 확인 실패({}): {}", type, e.getClass().getSimpleName());
@@ -879,15 +967,15 @@ public class EstateService {
             return result;
         }
 
+        String type = resolveComplexType(propertyType, aptSeq);
         // 나중에 생긴 표(학교·공원·어린이집·도서관·전통시장)는 따로 본다 —
         // 없으면 그 줄만 빠지고 나머지는 그대로 나온다.
         List<String> optional = readyOptionalKinds();
-        boolean offi = isOffi(propertyType);
         String sggCd = sggCdOf(aptSeq);
         List<Map<String, Object>> counts =
-                mapper().selectNearbyFacilities(offi, sggCd, aptSeq, capped, optional);
+                mapper().selectNearbyFacilities(type, sggCd, aptSeq, capped, optional);
         List<Map<String, Object>> nearest =
-                mapper().selectNearestFacilities(offi, sggCd, aptSeq, optional);
+                mapper().selectNearestFacilities(type, sggCd, aptSeq, optional);
 
         Map<String, Object> countByKind = new LinkedHashMap<>();
         if (counts != null) {
@@ -1103,7 +1191,7 @@ public class EstateService {
         long now = System.currentTimeMillis();
         if (now - boundaryColumnCheckedAtByType.getOrDefault(type, 0L) > 60_000L) {
             try {
-                boolean exists = mapper().existsComplexBoundaryColumn(isOffi(type)) != null;
+                boolean exists = mapper().existsComplexBoundaryColumn(type) != null;
                 boundaryColumnExistsByType.put(type, exists);
             } catch (RuntimeException e) {
                 log.info("테두리 컬럼 확인 실패({}): {}", type, e.getClass().getSimpleName());
@@ -1114,11 +1202,16 @@ public class EstateService {
     }
 
     public String getComplexBoundary(String propertyType, String aptSeq, String umdNm) {
-        String type = normType(propertyType);
+        String type = resolveComplexType(propertyType, aptSeq);
+        // 단독·다가구(-S)는 행정구역(동) 경계 폴리곤을 그리지 않는다 — 동 경계가 지도를 덮으면
+        // 논현동·삼성동 같은 행정 바운더리가 그대로 노출된다.
+        if ("sh".equals(type)) {
+            return "{\"available\":false,\"reason\":\"NO_BOUNDARY\",\"feature\":null}";
+        }
         if (!boundaryColumnReady(type)) {
             return "{\"available\":false,\"reason\":\"NOT_READY\",\"feature\":null}";
         }
-        Map<String, Object> row = mapper().selectComplexBoundary(isOffi(type), sggCdOf(aptSeq), aptSeq);
+        Map<String, Object> row = mapper().selectComplexBoundary(type, sggCdOf(aptSeq), aptSeq);
         Object geometry = row == null ? null : row.get("geometry");
         if (geometry == null) {
             return "{\"available\":false,\"reason\":\"NO_BOUNDARY\",\"feature\":null}";
@@ -1135,6 +1228,11 @@ public class EstateService {
         String type = normType(propertyType);
         int capped = Math.max(1, Math.min(limit, PIN_LIMIT_MAX));
         java.util.List<String> marked = normalizeKeys(keys);
+
+        if ("villa".equals(type)) {
+            return getVillaCombinedPins(minX, minY, maxX, maxY, fromYm, toYm, capped, marked, onlyKeys);
+        }
+
         if (!complexTableReady(type)) {
             return "{\"type\":\"FeatureCollection\",\"features\":[],\"coordinates_ready\":false,"
                     + "\"reason\":\"NO_TABLE\",\"message\":\"단지 좌표 표가 아직 만들어지지 않았습니다.\"}";
@@ -1159,7 +1257,7 @@ public class EstateService {
 
         Map<String, Object> row = geocoded == 0
                 ? null
-                : mapper().selectComplexPins(isOffi(type), minX, minY, maxX, maxY, fromYm, toYm,
+                : mapper().selectComplexPins(type, minX, minY, maxX, maxY, fromYm, toYm,
                         onlyKeys ? Math.max(capped, marked.size()) : capped, marked, onlyKeys);
         String features = row == null ? null : (String) row.get("features");
         if (features == null || features.isBlank()) {
@@ -1180,6 +1278,96 @@ public class EstateService {
             pinJsonCache.put(cacheKey, new CachedJson(json));
         }
         return json;
+    }
+
+    /**
+     * 빌라·다가구 통합 탭 핀 — 연립·다세대(rh) 개별 빌라 핀과 단독·다가구(sh) 법정동 대표 핀을
+     * 각각 조회해 하나의 FeatureCollection 으로 합친다. 단독·다가구 핀은 화면당 5~15개뿐이라
+     * 빌라 300개 상한에 밀리지 않도록 따로 붙여 함께 보여 준다.
+     */
+    private String getVillaCombinedPins(
+            double minX, double minY, double maxX, double maxY, Integer fromYm, Integer toYm, int capped,
+            java.util.List<String> marked, boolean onlyKeys) {
+        if (onlyKeys && marked.isEmpty()) {
+            return "{\"type\":\"FeatureCollection\",\"coordinates_ready\":true,"
+                    + "\"pins_truncated\":false,\"features\":[]}";
+        }
+        String cacheKey = onlyKeys
+                ? "villa:k:" + marked.hashCode() + ":" + fromYm + "-" + toYm
+                : "villa:" + Math.round(minX) + "," + Math.round(minY) + "," + Math.round(maxX) + ","
+                        + Math.round(maxY) + ":" + fromYm + "-" + toYm + ":" + capped;
+        CachedJson cachedPins = pinJsonCache.get(cacheKey);
+        if (cachedPins != null && cachedPins.fresh(PIN_JSON_TTL_MS)) {
+            return cachedPins.json;
+        }
+
+        List<String> rhKeys = new ArrayList<>();
+        List<String> shKeys = new ArrayList<>();
+        for (String k : marked) {
+            if (k.contains("-S")) {
+                shKeys.add(k);
+            } else {
+                rhKeys.add(k);
+            }
+        }
+
+        long[] rhProg = complexTableReady("rh") ? complexProgressCached("rh") : new long[] {0, 0};
+        long[] shProg = complexTableReady("sh") ? complexProgressCached("sh") : new long[] {0, 0};
+        long total = rhProg[0] + shProg[0];
+        long geocoded = rhProg[1] + shProg[1];
+
+        String rhFeatures = "[]";
+        boolean truncated = false;
+        if (rhProg[1] > 0 && (!onlyKeys || !rhKeys.isEmpty())) {
+            Map<String, Object> rhRow = mapper().selectComplexPins("rh", minX, minY, maxX, maxY, fromYm, toYm,
+                    onlyKeys ? Math.max(capped, rhKeys.size()) : capped, rhKeys, onlyKeys);
+            String f = rhRow == null ? null : (String) rhRow.get("features");
+            if (f != null && !f.isBlank()) {
+                rhFeatures = f;
+            }
+            truncated = !onlyKeys && rhRow != null && longOf(rhRow.get("picked_count")) >= capped;
+        }
+
+        String shFeatures = "[]";
+        if (shProg[1] > 0 && (!onlyKeys || !shKeys.isEmpty())) {
+            int shLimit = onlyKeys ? Math.max(capped, shKeys.size()) : Math.min(capped, 80);
+            Map<String, Object> shRow = mapper().selectComplexPins("sh", minX, minY, maxX, maxY, fromYm, toYm,
+                    shLimit, shKeys, onlyKeys);
+            String f = shRow == null ? null : (String) shRow.get("features");
+            if (f != null && !f.isBlank()) {
+                shFeatures = f;
+            }
+        }
+
+        String mergedFeatures = mergeJsonArrays(shFeatures, rhFeatures);
+        String json = "{\"type\":\"FeatureCollection\",\"coordinates_ready\":" + (geocoded > 0)
+                + ",\"complex_total\":" + total
+                + ",\"complex_geocoded\":" + geocoded
+                + ",\"pins_truncated\":" + truncated
+                + ",\"features\":" + mergedFeatures + "}";
+        if (geocoded > 0) {
+            if (pinJsonCache.size() >= PIN_JSON_CACHE_MAX) {
+                pinJsonCache.clear();
+            }
+            pinJsonCache.put(cacheKey, new CachedJson(json));
+        }
+        return json;
+    }
+
+    private static String mergeJsonArrays(String a, String b) {
+        String ia = unwrapJsonArray(a);
+        String ib = unwrapJsonArray(b);
+        if (ia.isEmpty() && ib.isEmpty()) return "[]";
+        if (ia.isEmpty()) return "[" + ib + "]";
+        if (ib.isEmpty()) return "[" + ia + "]";
+        return "[" + ia + "," + ib + "]";
+    }
+
+    private static String unwrapJsonArray(String json) {
+        if (json == null) return "";
+        String t = json.trim();
+        if (t.length() < 2 || t.charAt(0) != '[' || t.charAt(t.length() - 1) != ']') return "";
+        return t.substring(1, t.length() - 1).trim();
     }
 
     /** DB 가 돌려준 수를 long 으로 — 드라이버가 Long·BigDecimal 중 무엇으로 주든 받는다. */
@@ -1221,7 +1409,7 @@ public class EstateService {
         }
         long[] fresh = cached == null ? new long[] {0, 0} : cached;
         try {
-            Map<String, Object> progress = mapper().selectComplexGeocodeStats(isOffi(type));
+            Map<String, Object> progress = mapper().selectComplexGeocodeStats(type);
             if (progress != null) {
                 fresh = new long[] {asLong(progress.get("total")), asLong(progress.get("geocoded"))};
             }
@@ -1522,11 +1710,24 @@ public class EstateService {
         }
         int size = Math.max(1, Math.min(limit, COMPLEX_SEARCH_MAX));
 
-        List<ComplexEntry> index = complexIndex(propertyType);
+        String norm = normType(propertyType);
         List<ComplexEntry> hits = new ArrayList<>();
-        for (ComplexEntry e : index) {
-            if (matchRank(e, q) < NO_MATCH) {
-                hits.add(e);
+        if ("villa".equals(norm)) {
+            for (ComplexEntry e : complexIndex("sh")) {
+                if (matchRank(e, q) < NO_MATCH) {
+                    hits.add(e);
+                }
+            }
+            for (ComplexEntry e : complexIndex("rh")) {
+                if (matchRank(e, q) < NO_MATCH) {
+                    hits.add(e);
+                }
+            }
+        } else {
+            for (ComplexEntry e : complexIndex(norm)) {
+                if (matchRank(e, q) < NO_MATCH) {
+                    hits.add(e);
+                }
             }
         }
         hits.sort((a, b) -> {
@@ -1631,7 +1832,7 @@ public class EstateService {
         }
         long started = System.currentTimeMillis();
         List<ComplexEntry> built = new ArrayList<>();
-        for (Map<String, Object> row : mapper().selectComplexNameIndex(isOffi(type))) {
+        for (Map<String, Object> row : mapper().selectComplexNameIndex(normType(type))) {
             built.add(new ComplexEntry(row));
         }
         List<ComplexEntry> fixed = java.util.Collections.unmodifiableList(built);
@@ -1644,24 +1845,33 @@ public class EstateService {
     public List<Map<String, Object>> getComplexes(
             String propertyType, String sggCd, String umdNm, String keyword, int limit) {
         String type = normType(propertyType);
-        boolean offi = isOffi(type);
+        if ("villa".equals(type)) {
+            boolean plain = (umdNm == null || umdNm.isBlank()) && (keyword == null || keyword.isBlank());
+            java.util.function.Supplier<List<Map<String, Object>>> loader = () -> {
+                List<Map<String, Object>> combined = new ArrayList<>();
+                combined.addAll(mapper().selectComplexes("sh", sggCd, umdNm, keyword, Math.min(limit, 50)));
+                combined.addAll(mapper().selectComplexes("rh", sggCd, umdNm, keyword, limit));
+                combined.sort((a, b) -> Long.compare(asLong(b.get("deal_count")), asLong(a.get("deal_count"))));
+                return combined.size() > limit ? new ArrayList<>(combined.subList(0, limit)) : combined;
+            };
+            return plain ? cachedSggRows("villa:cx:" + sggCd + ":" + limit, loader) : loader.get();
+        }
         boolean plain = (umdNm == null || umdNm.isBlank()) && (keyword == null || keyword.isBlank());
         if (!plain) {
-            return new ArrayList<>(mapper().selectComplexes(offi, sggCd, umdNm, keyword, limit));
+            return new ArrayList<>(mapper().selectComplexes(type, sggCd, umdNm, keyword, limit));
         }
         return cachedSggRows(type + ":cx:" + sggCd + ":" + limit,
-                () -> mapper().selectComplexes(offi, sggCd, null, null, limit));
+                () -> mapper().selectComplexes(type, sggCd, null, null, limit));
     }
 
     public Map<String, Object> getComplexDetail(String propertyType, String aptSeq, String umdNm) {
         EstateMapper mapper = mapper();
-        String type = normType(propertyType);
-        boolean offi = isOffi(type);
+        String type = resolveComplexType(propertyType, aptSeq);
         String sggCd = sggCdOf(aptSeq);
-        Map<String, Object> summary = mapper.selectComplexSummary(offi, sggCd, aptSeq, umdNm);
+        Map<String, Object> summary = mapper.selectComplexSummary(type, sggCd, aptSeq, umdNm);
         boolean tradeAvailable = summary != null && !summary.isEmpty();
         if (!tradeAvailable) {
-            summary = mapper.selectComplexRentSummary(offi, sggCd, aptSeq, umdNm);
+            summary = mapper.selectComplexRentSummary(type, sggCd, aptSeq, umdNm);
             if (summary == null || summary.isEmpty()) {
                 return Map.of();
             }
@@ -1674,7 +1884,7 @@ public class EstateService {
         Object lat = null;
         if (complexTableReady(type)) {
             try {
-                Map<String, Object> point = mapper.selectComplexPoint(offi, sggCd, aptSeq);
+                Map<String, Object> point = mapper.selectComplexPoint(type, sggCd, aptSeq);
                 if (point != null) {
                     lon = point.get("lon");
                     lat = point.get("lat");
@@ -1688,38 +1898,42 @@ public class EstateService {
         result.put(
                 "areas",
                 tradeAvailable
-                        ? mapper.selectComplexAreas(offi, sggCd, aptSeq, umdNm)
-                        : mapper.selectComplexRentAreas(offi, sggCd, aptSeq, umdNm));
+                        ? mapper.selectComplexAreas(type, sggCd, aptSeq, umdNm)
+                        : mapper.selectComplexRentAreas(type, sggCd, aptSeq, umdNm));
         return result;
     }
 
     public List<Map<String, Object>> getComplexMonthly(
             String propertyType, String aptSeq, String umdNm, Integer pyeong, Integer fromYm, Integer toYm) {
+        String type = resolveComplexType(propertyType, aptSeq);
         return new ArrayList<>(
-                mapper().selectComplexMonthly(isOffi(propertyType), sggCdOf(aptSeq), aptSeq, umdNm, pyeong, fromYm, toYm));
+                mapper().selectComplexMonthly(type, sggCdOf(aptSeq), aptSeq, umdNm, pyeong, fromYm, toYm));
     }
 
     public List<Map<String, Object>> getComplexRentMonthly(
             String propertyType, String aptSeq, String umdNm, Integer pyeong, Integer fromYm, Integer toYm) {
+        String type = resolveComplexType(propertyType, aptSeq);
         return new ArrayList<>(
-                mapper().selectComplexRentMonthly(isOffi(propertyType), sggCdOf(aptSeq), aptSeq, umdNm, pyeong, fromYm, toYm));
+                mapper().selectComplexRentMonthly(type, sggCdOf(aptSeq), aptSeq, umdNm, pyeong, fromYm, toYm));
     }
 
     public List<Map<String, Object>> getComplexTrades(
             String propertyType, String aptSeq, String umdNm, Integer pyeong, int limit) {
-        return new ArrayList<>(mapper().selectComplexTrades(isOffi(propertyType), sggCdOf(aptSeq), aptSeq, umdNm, pyeong, limit));
+        String type = resolveComplexType(propertyType, aptSeq);
+        return new ArrayList<>(mapper().selectComplexTrades(type, sggCdOf(aptSeq), aptSeq, umdNm, pyeong, limit));
     }
 
     /** 단지(평형) 전월세 거래 목록. 매매 목록과 같은 모양으로 화면이 쓴다. */
     public List<Map<String, Object>> getComplexRentTrades(
             String propertyType, String aptSeq, String umdNm, Integer pyeong, int limit) {
-        return new ArrayList<>(mapper().selectComplexRentTrades(isOffi(propertyType), sggCdOf(aptSeq), aptSeq, umdNm, pyeong, limit));
+        String type = resolveComplexType(propertyType, aptSeq);
+        return new ArrayList<>(mapper().selectComplexRentTrades(type, sggCdOf(aptSeq), aptSeq, umdNm, pyeong, limit));
     }
 
     /** 지역별 평균 매매가 순위. 시도를 주면 그 시도 안에서만 순위를 낸다. */
     public List<Map<String, Object>> getTradeRanking(
             String propertyType, String sidoCd, Integer fromYm, Integer toYm, int limit) {
-        return new ArrayList<>(mapper().selectTradeRanking(isOffi(propertyType), sidoCd, fromYm, toYm, limit));
+        return new ArrayList<>(mapper().selectTradeRanking(normType(propertyType), sidoCd, fromYm, toYm, limit));
     }
 
     /** DB 접속 설정이 없을 때. 컨트롤러가 503 + NOT_CONFIGURED 로 바꿔 답한다. */

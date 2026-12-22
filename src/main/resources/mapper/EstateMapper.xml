@@ -32,17 +32,41 @@
         </if>
     </sql>
 
+    <sql id="tradeTable"><choose><when test="type == 'offi'">estate.offi_trade</when><when test="type == 'rh'">estate.rh_trade</when><when test="type == 'sh'">estate.sh_trade</when><otherwise>estate.apt_trade</otherwise></choose></sql>
+
+    <sql id="rentTable"><choose><when test="type == 'offi'">estate.offi_rent</when><when test="type == 'rh'">estate.rh_rent</when><when test="type == 'sh'">estate.sh_rent</when><otherwise>estate.apt_rent</otherwise></choose></sql>
+
+    <sql id="tradeMonthlyView"><choose><when test="type == 'offi'">estate.v_offi_trade_monthly</when><when test="type == 'rh'">estate.v_rh_trade_monthly</when><when test="type == 'sh'">estate.v_sh_trade_monthly</when><otherwise>estate.v_apt_trade_monthly</otherwise></choose></sql>
+
+    <sql id="rentMonthlyView"><choose><when test="type == 'offi'">estate.v_offi_rent_monthly</when><when test="type == 'rh'">estate.v_rh_rent_monthly</when><when test="type == 'sh'">estate.v_sh_rent_monthly</when><otherwise>estate.v_apt_rent_monthly</otherwise></choose></sql>
+
+    <sql id="areaCol"><choose><when test="type == 'sh'">${alias}total_floor_ar</when><otherwise>${alias}exclu_use_ar</otherwise></choose></sql>
+
     <!-- 건수는 정확히 세지 않고 통계(reltuples) 추정치를 쓴다. 두 표가 2,100만 행이라
          count(*) 는 한 번에 32초가 걸렸다(실측). 요약 카드용이라 추정으로 충분하고,
          응답에 rows_estimated: true 로 밝힌다. -->
     <select id="selectRowEstimates" resultType="map">
         <choose>
-            <when test="offi">
+            <when test="type == 'offi'">
                 select
                     greatest(0, (select reltuples::bigint from pg_class
                                   where oid = 'estate.offi_trade'::regclass)) as trade_rows,
                     greatest(0, (select reltuples::bigint from pg_class
                                   where oid = 'estate.offi_rent'::regclass))  as rent_rows
+            </when>
+            <when test="type == 'rh'">
+                select
+                    greatest(0, (select reltuples::bigint from pg_class
+                                  where oid = 'estate.rh_trade'::regclass)) as trade_rows,
+                    greatest(0, (select reltuples::bigint from pg_class
+                                  where oid = 'estate.rh_rent'::regclass))  as rent_rows
+            </when>
+            <when test="type == 'sh'">
+                select
+                    greatest(0, (select reltuples::bigint from pg_class
+                                  where oid = 'estate.sh_trade'::regclass)) as trade_rows,
+                    greatest(0, (select reltuples::bigint from pg_class
+                                  where oid = 'estate.sh_rent'::regclass))  as rent_rows
             </when>
             <otherwise>
                 select
@@ -88,13 +112,30 @@
       서비스가 코드 앞 2자리로 붙인다 — 17행이라 비용이 사실상 없다.
     -->
     <select id="selectRegions" resultType="map">
-        select t.sgg_cd,
-               coalesce(g.sgg_nm, t.sgg_cd) as sgg_nm,
-               count(*)                     as deal_count
-        from <choose><when test="offi">estate.offi_trade</when><otherwise>estate.apt_trade</otherwise></choose> t
-        left join public.g_sgg g on g.sgg_cd = t.sgg_cd
-        group by t.sgg_cd, g.sgg_nm
-        order by coalesce(g.sgg_nm, t.sgg_cd)
+        <choose>
+            <when test="type == 'villa'">
+                select u.sgg_cd,
+                       coalesce(g.sgg_nm, u.sgg_cd) as sgg_nm,
+                       sum(u.deal_count)::bigint    as deal_count
+                from (
+                    select sgg_cd, count(*) as deal_count from estate.rh_trade group by sgg_cd
+                    union all
+                    select sgg_cd, count(*) as deal_count from estate.sh_trade group by sgg_cd
+                ) u
+                left join public.g_sgg g on g.sgg_cd = u.sgg_cd
+                group by u.sgg_cd, g.sgg_nm
+                order by coalesce(g.sgg_nm, u.sgg_cd)
+            </when>
+            <otherwise>
+                select t.sgg_cd,
+                       coalesce(g.sgg_nm, t.sgg_cd) as sgg_nm,
+                       count(*)                     as deal_count
+                from <include refid="tradeTable"/> t
+                left join public.g_sgg g on g.sgg_cd = t.sgg_cd
+                group by t.sgg_cd, g.sgg_nm
+                order by coalesce(g.sgg_nm, t.sgg_cd)
+            </otherwise>
+        </choose>
     </select>
 
     <!-- 시도 코드·이름(17행). 시군구 코드 앞 2자리가 시도 코드다. -->
@@ -110,43 +151,115 @@
       전월세 표에는 없어서, 두 표에 공통으로 있는 키는 이름뿐이다. 자연키 인덱스도 이름 기준이다.
     -->
     <select id="selectEmdList" resultType="map">
-        select t.umd_nm,
-               count(*) as deal_count
-        from <choose><when test="offi">estate.offi_trade</when><otherwise>estate.apt_trade</otherwise></choose> t
-        where t.sgg_cd = #{sggCd}
-          and t.umd_nm is not null
-        group by t.umd_nm
-        order by t.umd_nm
+        <choose>
+            <when test="type == 'villa'">
+                select u.umd_nm, sum(u.deal_count)::bigint as deal_count
+                from (
+                    select umd_nm, count(*) as deal_count from estate.rh_trade
+                     where sgg_cd = #{sggCd} and umd_nm is not null group by umd_nm
+                    union all
+                    select umd_nm, count(*) as deal_count from estate.sh_trade
+                     where sgg_cd = #{sggCd} and umd_nm is not null group by umd_nm
+                ) u
+                group by u.umd_nm
+                order by u.umd_nm
+            </when>
+            <otherwise>
+                select t.umd_nm,
+                       count(*) as deal_count
+                from <include refid="tradeTable"/> t
+                where t.sgg_cd = #{sggCd}
+                  and t.umd_nm is not null
+                group by t.umd_nm
+                order by t.umd_nm
+            </otherwise>
+        </choose>
     </select>
 
     <!-- 지역을 고르면 미리 집계해 둔 뷰를 쓴다(빠르다). -->
     <select id="selectTradeMonthlyBySgg" resultType="map">
-        select deal_year, deal_month,
-               deal_year * 100 + deal_month as ym,
-               deal_count, avg_amount, median_amount,
-               min_amount, max_amount, avg_area, avg_amount_per_m2
-        from <choose><when test="offi">estate.v_offi_trade_monthly</when><otherwise>estate.v_apt_trade_monthly</otherwise></choose>
-        where sgg_cd = #{sggCd}
-        <include refid="ymFilter"><property name="alias" value=""/></include>
-        order by ym
+        <choose>
+            <when test="type == 'villa'">
+                select deal_year, deal_month,
+                       deal_year * 100 + deal_month as ym,
+                       count(*)                                                as deal_count,
+                       round(avg(deal_amount))                                 as avg_amount,
+                       percentile_cont(0.5) within group (order by deal_amount) as median_amount,
+                       min(deal_amount)                                        as min_amount,
+                       max(deal_amount)                                        as max_amount,
+                       round(avg(area), 2)                                     as avg_area,
+                       round(avg(deal_amount / nullif(area, 0)), 1)            as avg_amount_per_m2
+                from (
+                    select deal_year, deal_month, deal_amount, exclu_use_ar as area
+                      from estate.rh_trade
+                     where sgg_cd = #{sggCd} and deal_amount is not null
+                    <include refid="ymFilter"><property name="alias" value=""/></include>
+                    union all
+                    select deal_year, deal_month, deal_amount, total_floor_ar as area
+                      from estate.sh_trade
+                     where sgg_cd = #{sggCd} and deal_amount is not null
+                    <include refid="ymFilter"><property name="alias" value=""/></include>
+                ) u
+                group by deal_year, deal_month
+                order by ym
+            </when>
+            <otherwise>
+                select deal_year, deal_month,
+                       deal_year * 100 + deal_month as ym,
+                       deal_count, avg_amount, median_amount,
+                       min_amount, max_amount, avg_area, avg_amount_per_m2
+                from <include refid="tradeMonthlyView"/>
+                where sgg_cd = #{sggCd}
+                <include refid="ymFilter"><property name="alias" value=""/></include>
+                order by ym
+            </otherwise>
+        </choose>
     </select>
 
     <!-- 전국은 뷰가 지역별이라 그대로 쓸 수 없어(평균의 평균이 틀린다) 원본에서 다시 합친다. -->
     <select id="selectTradeMonthlyNationwide" resultType="map">
-        select deal_year, deal_month,
-               deal_year * 100 + deal_month as ym,
-               count(*)                                                as deal_count,
-               round(avg(deal_amount))                                 as avg_amount,
-               percentile_cont(0.5) within group (order by deal_amount) as median_amount,
-               min(deal_amount)                                        as min_amount,
-               max(deal_amount)                                        as max_amount,
-               round(avg(exclu_use_ar), 2)                             as avg_area,
-               round(avg(deal_amount / nullif(exclu_use_ar, 0)), 1)     as avg_amount_per_m2
-        from <choose><when test="offi">estate.offi_trade</when><otherwise>estate.apt_trade</otherwise></choose>
-        where deal_amount is not null
-        <include refid="ymFilter"><property name="alias" value=""/></include>
-        group by deal_year, deal_month
-        order by ym
+        <choose>
+            <when test="type == 'villa'">
+                select deal_year, deal_month,
+                       deal_year * 100 + deal_month as ym,
+                       count(*)                                                as deal_count,
+                       round(avg(deal_amount))                                 as avg_amount,
+                       percentile_cont(0.5) within group (order by deal_amount) as median_amount,
+                       min(deal_amount)                                        as min_amount,
+                       max(deal_amount)                                        as max_amount,
+                       round(avg(area), 2)                                     as avg_area,
+                       round(avg(deal_amount / nullif(area, 0)), 1)            as avg_amount_per_m2
+                from (
+                    select deal_year, deal_month, deal_amount, exclu_use_ar as area
+                      from estate.rh_trade
+                     where deal_amount is not null
+                    <include refid="ymFilter"><property name="alias" value=""/></include>
+                    union all
+                    select deal_year, deal_month, deal_amount, total_floor_ar as area
+                      from estate.sh_trade
+                     where deal_amount is not null
+                    <include refid="ymFilter"><property name="alias" value=""/></include>
+                ) u
+                group by deal_year, deal_month
+                order by ym
+            </when>
+            <otherwise>
+                select deal_year, deal_month,
+                       deal_year * 100 + deal_month as ym,
+                       count(*)                                                as deal_count,
+                       round(avg(deal_amount))                                 as avg_amount,
+                       percentile_cont(0.5) within group (order by deal_amount) as median_amount,
+                       min(deal_amount)                                        as min_amount,
+                       max(deal_amount)                                        as max_amount,
+                       round(avg(<include refid="areaCol"><property name="alias" value=""/></include>), 2)                             as avg_area,
+                       round(avg(deal_amount / nullif(<include refid="areaCol"><property name="alias" value=""/></include>, 0)), 1)     as avg_amount_per_m2
+                from <include refid="tradeTable"/>
+                where deal_amount is not null
+                <include refid="ymFilter"><property name="alias" value=""/></include>
+                group by deal_year, deal_month
+                order by ym
+            </otherwise>
+        </choose>
     </select>
 
     <!--
@@ -155,70 +268,182 @@
       한 동이면 수 ms 다(실측 3ms).
     -->
     <select id="selectTradeMonthlyByUmd" resultType="map">
-        select deal_year, deal_month,
-               deal_year * 100 + deal_month as ym,
-               count(*)                                                as deal_count,
-               round(avg(deal_amount))                                 as avg_amount,
-               percentile_cont(0.5) within group (order by deal_amount) as median_amount,
-               min(deal_amount)                                        as min_amount,
-               max(deal_amount)                                        as max_amount,
-               round(avg(exclu_use_ar), 2)                             as avg_area,
-               round(avg(deal_amount / nullif(exclu_use_ar, 0)), 1)     as avg_amount_per_m2
-        from <choose><when test="offi">estate.offi_trade</when><otherwise>estate.apt_trade</otherwise></choose>
-        where sgg_cd = #{sggCd}
-          and umd_nm = #{umdNm}
-          and deal_amount is not null
-        <include refid="ymFilter"><property name="alias" value=""/></include>
-        group by deal_year, deal_month
-        order by ym
+        <choose>
+            <when test="type == 'villa'">
+                select deal_year, deal_month,
+                       deal_year * 100 + deal_month as ym,
+                       count(*)                                                as deal_count,
+                       round(avg(deal_amount))                                 as avg_amount,
+                       percentile_cont(0.5) within group (order by deal_amount) as median_amount,
+                       min(deal_amount)                                        as min_amount,
+                       max(deal_amount)                                        as max_amount,
+                       round(avg(area), 2)                                     as avg_area,
+                       round(avg(deal_amount / nullif(area, 0)), 1)            as avg_amount_per_m2
+                from (
+                    select deal_year, deal_month, deal_amount, exclu_use_ar as area
+                      from estate.rh_trade
+                     where sgg_cd = #{sggCd} and umd_nm = #{umdNm} and deal_amount is not null
+                    <include refid="ymFilter"><property name="alias" value=""/></include>
+                    union all
+                    select deal_year, deal_month, deal_amount, total_floor_ar as area
+                      from estate.sh_trade
+                     where sgg_cd = #{sggCd} and umd_nm = #{umdNm} and deal_amount is not null
+                    <include refid="ymFilter"><property name="alias" value=""/></include>
+                ) u
+                group by deal_year, deal_month
+                order by ym
+            </when>
+            <otherwise>
+                select deal_year, deal_month,
+                       deal_year * 100 + deal_month as ym,
+                       count(*)                                                as deal_count,
+                       round(avg(deal_amount))                                 as avg_amount,
+                       percentile_cont(0.5) within group (order by deal_amount) as median_amount,
+                       min(deal_amount)                                        as min_amount,
+                       max(deal_amount)                                        as max_amount,
+                       round(avg(<include refid="areaCol"><property name="alias" value=""/></include>), 2)                             as avg_area,
+                       round(avg(deal_amount / nullif(<include refid="areaCol"><property name="alias" value=""/></include>, 0)), 1)     as avg_amount_per_m2
+                from <include refid="tradeTable"/>
+                where sgg_cd = #{sggCd}
+                  and umd_nm = #{umdNm}
+                  and deal_amount is not null
+                <include refid="ymFilter"><property name="alias" value=""/></include>
+                group by deal_year, deal_month
+                order by ym
+            </otherwise>
+        </choose>
     </select>
 
     <!-- 읍면동까지 좁힌 전월세 추세. 전세·월세 구분은 monthly_rent = 0 (다른 조회와 같은 기준). -->
     <select id="selectRentMonthlyByUmd" resultType="map">
-        select deal_year, deal_month,
-               deal_year * 100 + deal_month as ym,
-               count(*)                                                             as deal_count,
-               count(*) filter (where coalesce(monthly_rent, 0) = 0)                 as jeonse_count,
-               count(*) filter (where coalesce(monthly_rent, 0) &gt; 0)              as wolse_count,
-               round(avg(deposit) filter (where coalesce(monthly_rent, 0) = 0))      as avg_jeonse_deposit,
-               round(avg(deposit) filter (where coalesce(monthly_rent, 0) &gt; 0))   as avg_wolse_deposit,
-               round(avg(monthly_rent) filter (where coalesce(monthly_rent, 0) &gt; 0)) as avg_monthly_rent,
-               round(avg(exclu_use_ar), 2)                                          as avg_area
-        from <choose><when test="offi">estate.offi_rent</when><otherwise>estate.apt_rent</otherwise></choose>
-        where sgg_cd = #{sggCd}
-          and umd_nm = #{umdNm}
-        <include refid="ymFilter"><property name="alias" value=""/></include>
-        group by deal_year, deal_month
-        order by ym
+        <choose>
+            <when test="type == 'villa'">
+                select deal_year, deal_month,
+                       deal_year * 100 + deal_month as ym,
+                       count(*)                                                             as deal_count,
+                       count(*) filter (where coalesce(monthly_rent, 0) = 0)                 as jeonse_count,
+                       count(*) filter (where coalesce(monthly_rent, 0) &gt; 0)              as wolse_count,
+                       round(avg(deposit) filter (where coalesce(monthly_rent, 0) = 0))      as avg_jeonse_deposit,
+                       round(avg(deposit) filter (where coalesce(monthly_rent, 0) &gt; 0))   as avg_wolse_deposit,
+                       round(avg(monthly_rent) filter (where coalesce(monthly_rent, 0) &gt; 0)) as avg_monthly_rent,
+                       round(avg(area), 2)                                                  as avg_area
+                from (
+                    select deal_year, deal_month, deposit, monthly_rent, exclu_use_ar as area
+                      from estate.rh_rent
+                     where sgg_cd = #{sggCd} and umd_nm = #{umdNm}
+                    <include refid="ymFilter"><property name="alias" value=""/></include>
+                    union all
+                    select deal_year, deal_month, deposit, monthly_rent, total_floor_ar as area
+                      from estate.sh_rent
+                     where sgg_cd = #{sggCd} and umd_nm = #{umdNm}
+                    <include refid="ymFilter"><property name="alias" value=""/></include>
+                ) u
+                group by deal_year, deal_month
+                order by ym
+            </when>
+            <otherwise>
+                select deal_year, deal_month,
+                       deal_year * 100 + deal_month as ym,
+                       count(*)                                                             as deal_count,
+                       count(*) filter (where coalesce(monthly_rent, 0) = 0)                 as jeonse_count,
+                       count(*) filter (where coalesce(monthly_rent, 0) &gt; 0)              as wolse_count,
+                       round(avg(deposit) filter (where coalesce(monthly_rent, 0) = 0))      as avg_jeonse_deposit,
+                       round(avg(deposit) filter (where coalesce(monthly_rent, 0) &gt; 0))   as avg_wolse_deposit,
+                       round(avg(monthly_rent) filter (where coalesce(monthly_rent, 0) &gt; 0)) as avg_monthly_rent,
+                       round(avg(<include refid="areaCol"><property name="alias" value=""/></include>), 2)                                          as avg_area
+                from <include refid="rentTable"/>
+                where sgg_cd = #{sggCd}
+                  and umd_nm = #{umdNm}
+                <include refid="ymFilter"><property name="alias" value=""/></include>
+                group by deal_year, deal_month
+                order by ym
+            </otherwise>
+        </choose>
     </select>
 
     <select id="selectRentMonthlyBySgg" resultType="map">
-        select deal_year, deal_month,
-               deal_year * 100 + deal_month as ym,
-               deal_count, jeonse_count, wolse_count,
-               avg_jeonse_deposit, avg_wolse_deposit, avg_monthly_rent, avg_area
-        from <choose><when test="offi">estate.v_offi_rent_monthly</when><otherwise>estate.v_apt_rent_monthly</otherwise></choose>
-        where sgg_cd = #{sggCd}
-        <include refid="ymFilter"><property name="alias" value=""/></include>
-        order by ym
+        <choose>
+            <when test="type == 'villa'">
+                select deal_year, deal_month,
+                       deal_year * 100 + deal_month as ym,
+                       count(*)                                                             as deal_count,
+                       count(*) filter (where coalesce(monthly_rent, 0) = 0)                 as jeonse_count,
+                       count(*) filter (where coalesce(monthly_rent, 0) &gt; 0)              as wolse_count,
+                       round(avg(deposit) filter (where coalesce(monthly_rent, 0) = 0))      as avg_jeonse_deposit,
+                       round(avg(deposit) filter (where coalesce(monthly_rent, 0) &gt; 0))   as avg_wolse_deposit,
+                       round(avg(monthly_rent) filter (where coalesce(monthly_rent, 0) &gt; 0)) as avg_monthly_rent,
+                       round(avg(area), 2)                                                  as avg_area
+                from (
+                    select deal_year, deal_month, deposit, monthly_rent, exclu_use_ar as area
+                      from estate.rh_rent
+                     where sgg_cd = #{sggCd}
+                    <include refid="ymFilter"><property name="alias" value=""/></include>
+                    union all
+                    select deal_year, deal_month, deposit, monthly_rent, total_floor_ar as area
+                      from estate.sh_rent
+                     where sgg_cd = #{sggCd}
+                    <include refid="ymFilter"><property name="alias" value=""/></include>
+                ) u
+                group by deal_year, deal_month
+                order by ym
+            </when>
+            <otherwise>
+                select deal_year, deal_month,
+                       deal_year * 100 + deal_month as ym,
+                       deal_count, jeonse_count, wolse_count,
+                       avg_jeonse_deposit, avg_wolse_deposit, avg_monthly_rent, avg_area
+                from <include refid="rentMonthlyView"/>
+                where sgg_cd = #{sggCd}
+                <include refid="ymFilter"><property name="alias" value=""/></include>
+                order by ym
+            </otherwise>
+        </choose>
     </select>
 
     <!-- 전세·월세 구분은 monthly_rent = 0 하나로 한다(화면·백엔드 같은 기준). -->
     <select id="selectRentMonthlyNationwide" resultType="map">
-        select deal_year, deal_month,
-               deal_year * 100 + deal_month as ym,
-               count(*)                                                             as deal_count,
-               count(*) filter (where coalesce(monthly_rent, 0) = 0)                 as jeonse_count,
-               count(*) filter (where coalesce(monthly_rent, 0) &gt; 0)              as wolse_count,
-               round(avg(deposit) filter (where coalesce(monthly_rent, 0) = 0))      as avg_jeonse_deposit,
-               round(avg(deposit) filter (where coalesce(monthly_rent, 0) &gt; 0))   as avg_wolse_deposit,
-               round(avg(monthly_rent) filter (where coalesce(monthly_rent, 0) &gt; 0)) as avg_monthly_rent,
-               round(avg(exclu_use_ar), 2)                                          as avg_area
-        from <choose><when test="offi">estate.offi_rent</when><otherwise>estate.apt_rent</otherwise></choose>
-        where 1 = 1
-        <include refid="ymFilter"><property name="alias" value=""/></include>
-        group by deal_year, deal_month
-        order by ym
+        <choose>
+            <when test="type == 'villa'">
+                select deal_year, deal_month,
+                       deal_year * 100 + deal_month as ym,
+                       count(*)                                                             as deal_count,
+                       count(*) filter (where coalesce(monthly_rent, 0) = 0)                 as jeonse_count,
+                       count(*) filter (where coalesce(monthly_rent, 0) &gt; 0)              as wolse_count,
+                       round(avg(deposit) filter (where coalesce(monthly_rent, 0) = 0))      as avg_jeonse_deposit,
+                       round(avg(deposit) filter (where coalesce(monthly_rent, 0) &gt; 0))   as avg_wolse_deposit,
+                       round(avg(monthly_rent) filter (where coalesce(monthly_rent, 0) &gt; 0)) as avg_monthly_rent,
+                       round(avg(area), 2)                                                  as avg_area
+                from (
+                    select deal_year, deal_month, deposit, monthly_rent, exclu_use_ar as area
+                      from estate.rh_rent
+                     where 1 = 1
+                    <include refid="ymFilter"><property name="alias" value=""/></include>
+                    union all
+                    select deal_year, deal_month, deposit, monthly_rent, total_floor_ar as area
+                      from estate.sh_rent
+                     where 1 = 1
+                    <include refid="ymFilter"><property name="alias" value=""/></include>
+                ) u
+                group by deal_year, deal_month
+                order by ym
+            </when>
+            <otherwise>
+                select deal_year, deal_month,
+                       deal_year * 100 + deal_month as ym,
+                       count(*)                                                             as deal_count,
+                       count(*) filter (where coalesce(monthly_rent, 0) = 0)                 as jeonse_count,
+                       count(*) filter (where coalesce(monthly_rent, 0) &gt; 0)              as wolse_count,
+                       round(avg(deposit) filter (where coalesce(monthly_rent, 0) = 0))      as avg_jeonse_deposit,
+                       round(avg(deposit) filter (where coalesce(monthly_rent, 0) &gt; 0))   as avg_wolse_deposit,
+                       round(avg(monthly_rent) filter (where coalesce(monthly_rent, 0) &gt; 0)) as avg_monthly_rent,
+                       round(avg(<include refid="areaCol"><property name="alias" value=""/></include>), 2)                                          as avg_area
+                from <include refid="rentTable"/>
+                where 1 = 1
+                <include refid="ymFilter"><property name="alias" value=""/></include>
+                group by deal_year, deal_month
+                order by ym
+            </otherwise>
+        </choose>
     </select>
 
     <!--
@@ -281,54 +506,83 @@
       캐시하고 기동 직후 예열한다. 시도 코드는 sgg_cd 앞 2자리다.
     -->
     <select id="selectRegionStatsSido" resultType="map">
-        select substring(t.sgg_cd, 1, 2)  as code,
-               count(*)                   as deal_count,
-               round(avg(t.deal_amount))  as avg_amount,
-               round(avg(t.deal_amount / nullif(t.exclu_use_ar, 0)), 1) as avg_amount_per_m2
-        from <choose><when test="offi">estate.offi_trade</when><otherwise>estate.apt_trade</otherwise></choose> t
-        where t.deal_amount is not null
-        <include refid="ymFilter"><property name="alias" value="t."/></include>
-        group by substring(t.sgg_cd, 1, 2)
+        <choose>
+            <when test="type == 'villa'">
+                select substring(u.sgg_cd, 1, 2)  as code,
+                       count(*)                   as deal_count,
+                       round(avg(u.deal_amount))  as avg_amount,
+                       round(avg(u.deal_amount / nullif(u.area, 0)), 1) as avg_amount_per_m2
+                from (
+                    select sgg_cd, deal_amount, exclu_use_ar as area from estate.rh_trade
+                     where deal_amount is not null <include refid="ymFilter"><property name="alias" value=""/></include>
+                    union all
+                    select sgg_cd, deal_amount, total_floor_ar as area from estate.sh_trade
+                     where deal_amount is not null <include refid="ymFilter"><property name="alias" value=""/></include>
+                ) u
+                group by substring(u.sgg_cd, 1, 2)
+            </when>
+            <otherwise>
+                select substring(t.sgg_cd, 1, 2)  as code,
+                       count(*)                   as deal_count,
+                       round(avg(t.deal_amount))  as avg_amount,
+                       round(avg(t.deal_amount / nullif(<include refid="areaCol"><property name="alias" value="t."/></include>, 0)), 1) as avg_amount_per_m2
+                from <include refid="tradeTable"/> t
+                where t.deal_amount is not null
+                <include refid="ymFilter"><property name="alias" value="t."/></include>
+                group by substring(t.sgg_cd, 1, 2)
+            </otherwise>
+        </choose>
     </select>
 
     <!-- 시군구별 평균가(기간 조건). 경계와 달리 기간마다 달라지므로 캐시하지 않는다. -->
     <select id="selectRegionStatsSgg" resultType="map">
-        select t.sgg_cd                   as code,
-               count(*)                   as deal_count,
-               round(avg(t.deal_amount))  as avg_amount,
-               round(avg(t.deal_amount / nullif(t.exclu_use_ar, 0)), 1) as avg_amount_per_m2
-        from <choose><when test="offi">estate.offi_trade</when><otherwise>estate.apt_trade</otherwise></choose> t
-        where t.deal_amount is not null
-        <if test="sidoCd != null and sidoCd != ''">
-            <!-- 앞 2자리를 자르면 인덱스를 못 타므로 코드 범위로 좁힌다 -->
-            and t.sgg_cd between #{sidoCd} || '000' and #{sidoCd} || '999'
-        </if>
-        <include refid="ymFilter"><property name="alias" value="t."/></include>
-        group by t.sgg_cd
+        <choose>
+            <when test="type == 'villa'">
+                select u.sgg_cd                   as code,
+                       count(*)                   as deal_count,
+                       round(avg(u.deal_amount))  as avg_amount,
+                       round(avg(u.deal_amount / nullif(u.area, 0)), 1) as avg_amount_per_m2
+                from (
+                    select sgg_cd, deal_amount, exclu_use_ar as area from estate.rh_trade
+                     where deal_amount is not null
+                    <if test="sidoCd != null and sidoCd != ''">
+                       and sgg_cd between #{sidoCd} || '000' and #{sidoCd} || '999'
+                    </if>
+                    <include refid="ymFilter"><property name="alias" value=""/></include>
+                    union all
+                    select sgg_cd, deal_amount, total_floor_ar as area from estate.sh_trade
+                     where deal_amount is not null
+                    <if test="sidoCd != null and sidoCd != ''">
+                       and sgg_cd between #{sidoCd} || '000' and #{sidoCd} || '999'
+                    </if>
+                    <include refid="ymFilter"><property name="alias" value=""/></include>
+                ) u
+                group by u.sgg_cd
+            </when>
+            <otherwise>
+                select t.sgg_cd                   as code,
+                       count(*)                   as deal_count,
+                       round(avg(t.deal_amount))  as avg_amount,
+                       round(avg(t.deal_amount / nullif(<include refid="areaCol"><property name="alias" value="t."/></include>, 0)), 1) as avg_amount_per_m2
+                from <include refid="tradeTable"/> t
+                where t.deal_amount is not null
+                <if test="sidoCd != null and sidoCd != ''">
+                    <!-- 앞 2자리를 자르면 인덱스를 못 타므로 코드 범위로 좁힌다 -->
+                    and t.sgg_cd between #{sidoCd} || '000' and #{sidoCd} || '999'
+                </if>
+                <include refid="ymFilter"><property name="alias" value="t."/></include>
+                group by t.sgg_cd
+            </otherwise>
+        </choose>
     </select>
 
     <!--
-      읍면동별 평균가. 아파트는 sgg_cd || umd_cd 앞 8자리, 오피스텔은 umd_cd 가 없어
-      public.g_emd 와 읍면동명(또는 읍·면 앞부분)으로 맞춘다(99.56% 일치 확인).
+      읍면동별 평균가. 아파트는 sgg_cd || umd_cd 앞 8자리, 오피스텔·연립·단독은 umd_cd 가 없어
+      public.g_emd 와 읍면동명(또는 읍·면 앞부분)으로 맞춘다.
     -->
     <select id="selectRegionStatsEmd" resultType="map">
         <choose>
-            <when test="offi">
-                select g.emd_cd                   as code,
-                       count(*)                   as deal_count,
-                       round(avg(t.deal_amount))  as avg_amount,
-                       round(avg(t.deal_amount / nullif(t.exclu_use_ar, 0)), 1) as avg_amount_per_m2
-                from estate.offi_trade t
-                join public.g_emd g
-                  on g.emd_cd like #{sggCd} || '%'
-                 and (g.emd_nm = t.umd_nm or g.emd_nm = split_part(t.umd_nm, ' ', 1))
-                where t.sgg_cd = #{sggCd}
-                  and t.umd_nm is not null
-                  and t.deal_amount is not null
-                <include refid="ymFilter"><property name="alias" value="t."/></include>
-                group by g.emd_cd
-            </when>
-            <otherwise>
+            <when test="type == 'apt'">
                 select substring(t.sgg_cd || t.umd_cd, 1, 8) as code,
                        count(*)                   as deal_count,
                        round(avg(t.deal_amount))  as avg_amount,
@@ -339,27 +593,73 @@
                   and t.deal_amount is not null
                 <include refid="ymFilter"><property name="alias" value="t."/></include>
                 group by substring(t.sgg_cd || t.umd_cd, 1, 8)
+            </when>
+            <when test="type == 'villa'">
+                select g.emd_cd                   as code,
+                       count(*)                   as deal_count,
+                       round(avg(u.deal_amount))  as avg_amount,
+                       round(avg(u.deal_amount / nullif(u.area, 0)), 1) as avg_amount_per_m2
+                from (
+                    select umd_nm, deal_amount, exclu_use_ar as area from estate.rh_trade
+                     where sgg_cd = #{sggCd} and umd_nm is not null and deal_amount is not null
+                    <include refid="ymFilter"><property name="alias" value=""/></include>
+                    union all
+                    select umd_nm, deal_amount, total_floor_ar as area from estate.sh_trade
+                     where sgg_cd = #{sggCd} and umd_nm is not null and deal_amount is not null
+                    <include refid="ymFilter"><property name="alias" value=""/></include>
+                ) u
+                join public.g_emd g
+                  on g.emd_cd like #{sggCd} || '%'
+                 and (g.emd_nm = u.umd_nm or g.emd_nm = split_part(u.umd_nm, ' ', 1))
+                group by g.emd_cd
+            </when>
+            <otherwise>
+                select g.emd_cd                   as code,
+                       count(*)                   as deal_count,
+                       round(avg(t.deal_amount))  as avg_amount,
+                       round(avg(t.deal_amount / nullif(<include refid="areaCol"><property name="alias" value="t."/></include>, 0)), 1) as avg_amount_per_m2
+                from <include refid="tradeTable"/> t
+                join public.g_emd g
+                  on g.emd_cd like #{sggCd} || '%'
+                 and (g.emd_nm = t.umd_nm or g.emd_nm = split_part(t.umd_nm, ' ', 1))
+                where t.sgg_cd = #{sggCd}
+                  and t.umd_nm is not null
+                  and t.deal_amount is not null
+                <include refid="ymFilter"><property name="alias" value="t."/></include>
+                group by g.emd_cd
             </otherwise>
         </choose>
     </select>
 
     <!--
       ───────────────────────────── 지도 단지 핀 ─────────────────────────────
-      호갱노노식 핀이다. 좌표는 실거래 원천에 없어 따로 모아 둔 `estate.apt_complex` / `estate.offi_complex` 에서 읽는다.
+      호갱노노식 핀이다. 좌표는 실거래 원천에 없어 따로 모아 둔 `estate.apt_complex` / `estate.offi_complex` / `estate.rh_complex` (단독·다가구는 `public.g_emd`)에서 읽는다.
     -->
     <select id="existsComplexTable" resultType="string">
         <choose>
-            <when test="offi">select to_regclass('estate.offi_complex')::text</when>
+            <when test="type == 'offi'">select to_regclass('estate.offi_complex')::text</when>
+            <when test="type == 'rh'">select to_regclass('estate.rh_complex')::text</when>
+            <when test="type == 'sh'">select to_regclass('public.g_emd')::text</when>
             <otherwise>select to_regclass('estate.apt_complex')::text</otherwise>
         </choose>
     </select>
 
     <!-- 좌표 수집 진행률. 화면이 "핀이 왜 없는지"를 숫자로 알려 주는 데 쓴다. -->
     <select id="selectComplexGeocodeStats" resultType="map">
-        select count(*)                                        as total,
-               count(*) filter (where geom is not null)         as geocoded,
-               count(*) filter (where geocode_status = 'FAILED') as failed
-        from <choose><when test="offi">estate.offi_complex</when><otherwise>estate.apt_complex</otherwise></choose>
+        <choose>
+            <when test="type == 'sh'">
+                select count(*)                                as total,
+                       count(*) filter (where geom is not null) as geocoded,
+                       0::bigint                               as failed
+                from public.g_emd
+            </when>
+            <otherwise>
+                select count(*)                                        as total,
+                       count(*) filter (where geom is not null)         as geocoded,
+                       count(*) filter (where geocode_status = 'FAILED') as failed
+                from <choose><when test="type == 'offi'">estate.offi_complex</when><when test="type == 'rh'">estate.rh_complex</when><otherwise>estate.apt_complex</otherwise></choose>
+            </otherwise>
+        </choose>
     </select>
 
     <!-- 단지 테두리(연속지적도 필지) 컬럼 존재 확인. -->
@@ -367,7 +667,7 @@
         select column_name
         from information_schema.columns
         where table_schema = 'estate'
-          and table_name = <choose><when test="offi">'offi_complex'</when><otherwise>'apt_complex'</otherwise></choose>
+          and table_name = <choose><when test="type == 'offi'">'offi_complex'</when><when test="type == 'rh'">'rh_complex'</when><otherwise>'apt_complex'</otherwise></choose>
           and column_name = 'boundary'
     </select>
 
@@ -762,12 +1062,25 @@
     <select id="selectNearbyFacilities" resultType="map">
         with c as (
             <choose>
-                <when test="offi">
+                <when test="type == 'offi'">
                     select ST_SetSRID(ST_MakePoint(lon, lat), 4326) as p4326
                       from estate.offi_complex
                      where sgg_cd = #{sggCd}
                        and offi_seq = #{aptSeq}
                        and lon is not null
+                </when>
+                <when test="type == 'rh'">
+                    select ST_SetSRID(ST_MakePoint(lon, lat), 4326) as p4326
+                      from estate.rh_complex
+                     where sgg_cd = #{sggCd}
+                       and rh_seq = #{aptSeq}
+                       and lon is not null
+                </when>
+                <when test="type == 'sh'">
+                    select ST_SetSRID(ST_PointOnSurface(geom), 4326) as p4326
+                      from public.g_emd
+                     where emd_cd = substring(#{aptSeq} from 8)
+                       and geom is not null
                 </when>
                 <otherwise>
                     select ST_SetSRID(ST_MakePoint(lon, lat), 4326) as p4326
@@ -886,10 +1199,20 @@
     -->
     <sql id="nearestPoint">
         <choose>
-            <when test="offi">
+            <when test="type == 'offi'">
                 (select ST_Transform(ST_SetSRID(ST_MakePoint(lon, lat), 4326), 3857)
                    from estate.offi_complex
                   where sgg_cd = #{sggCd} and offi_seq = #{aptSeq} and lon is not null)
+            </when>
+            <when test="type == 'rh'">
+                (select ST_Transform(ST_SetSRID(ST_MakePoint(lon, lat), 4326), 3857)
+                   from estate.rh_complex
+                  where sgg_cd = #{sggCd} and rh_seq = #{aptSeq} and lon is not null)
+            </when>
+            <when test="type == 'sh'">
+                (select ST_Transform(ST_SetSRID(ST_PointOnSurface(geom), 4326), 3857)
+                   from public.g_emd
+                  where emd_cd = substring(#{aptSeq} from 8) and geom is not null)
             </when>
             <otherwise>
                 (select ST_Transform(ST_SetSRID(ST_MakePoint(lon, lat), 4326), 3857)
@@ -900,10 +1223,20 @@
     </sql>
     <sql id="nearestOrigin">
         <choose>
-            <when test="offi">
+            <when test="type == 'offi'">
                 (select ST_SetSRID(ST_MakePoint(lon, lat), 4326)::geography
                    from estate.offi_complex
                   where sgg_cd = #{sggCd} and offi_seq = #{aptSeq} and lon is not null)
+            </when>
+            <when test="type == 'rh'">
+                (select ST_SetSRID(ST_MakePoint(lon, lat), 4326)::geography
+                   from estate.rh_complex
+                  where sgg_cd = #{sggCd} and rh_seq = #{aptSeq} and lon is not null)
+            </when>
+            <when test="type == 'sh'">
+                (select ST_SetSRID(ST_PointOnSurface(geom), 4326)::geography
+                   from public.g_emd
+                  where emd_cd = substring(#{aptSeq} from 8) and geom is not null)
             </when>
             <otherwise>
                 (select ST_SetSRID(ST_MakePoint(lon, lat), 4326)::geography
@@ -1034,16 +1367,33 @@
       수십 KB 라, 화면에 보이는 단지 300개를 통째로 보내면 핀 응답이 수 MB 가 된다.
       좌표는 6자리로 줄인다(1m 안쪽, 화면에서 차이 없음).
     -->
-    <!-- 단지 좌표 — (sgg_cd, apt_seq/offi_seq) 로 한 행. 단지까지 길찾기의 도착점(2026-12-16) -->
+    <!-- 단지 좌표 — (sgg_cd, apt_seq/offi_seq/rh_seq) 로 한 행. 단지까지 길찾기의 도착점(2026-12-16) -->
     <select id="selectComplexPoint" resultType="map">
         <choose>
-            <when test="offi">
+            <when test="type == 'offi'">
                 select c.lon, c.lat
                   from estate.offi_complex c
                  where c.sgg_cd = #{sggCd}
                    and c.offi_seq = #{aptSeq}
                    and c.lon is not null
                    and c.lat is not null
+                 limit 1
+            </when>
+            <when test="type == 'rh'">
+                select c.lon, c.lat
+                  from estate.rh_complex c
+                 where c.sgg_cd = #{sggCd}
+                   and c.rh_seq = #{aptSeq}
+                   and c.lon is not null
+                   and c.lat is not null
+                 limit 1
+            </when>
+            <when test="type == 'sh'">
+                select ST_X(ST_PointOnSurface(g.geom)) as lon,
+                       ST_Y(ST_PointOnSurface(g.geom)) as lat
+                  from public.g_emd g
+                 where g.emd_cd = substring(#{aptSeq} from 8)
+                   and g.geom is not null
                  limit 1
             </when>
             <otherwise>
@@ -1060,7 +1410,7 @@
 
     <select id="selectComplexBoundary" resultType="map">
         <choose>
-            <when test="offi">
+            <when test="type == 'offi'">
                 select c.offi_seq as apt_seq,
                        c.offi_nm  as apt_nm,
                        ST_AsGeoJSON(ST_Transform(c.boundary, 4326), 6) as geometry,
@@ -1068,6 +1418,16 @@
                 from estate.offi_complex c
                 where c.sgg_cd = #{sggCd}
                   and c.offi_seq = #{aptSeq}
+                  and c.boundary is not null
+            </when>
+            <when test="type == 'rh'">
+                select c.rh_seq    as apt_seq,
+                       c.mhouse_nm as apt_nm,
+                       ST_AsGeoJSON(ST_Transform(c.boundary, 4326), 6) as geometry,
+                       round(ST_Area(ST_Transform(c.boundary, 4326)::geography))::bigint as area_m2
+                from estate.rh_complex c
+                where c.sgg_cd = #{sggCd}
+                  and c.rh_seq = #{aptSeq}
                   and c.boundary is not null
             </when>
             <otherwise>
@@ -1094,7 +1454,7 @@
     <select id="selectComplexPins" resultType="map">
         with picked as (
             <choose>
-                <when test="offi">
+                <when test="type == 'offi'">
                     select c.offi_seq as apt_seq, c.offi_nm as apt_nm, c.sgg_cd, c.umd_nm, c.jibun, c.build_year,
                            c.lon, c.lat, c.trade_count, c.rent_count,
                            c.trade_count + c.rent_count as activity_count
@@ -1110,6 +1470,50 @@
                         </otherwise>
                     </choose>
                     order by c.trade_count + c.rent_count desc
+                    limit #{limit}
+                </when>
+                <when test="type == 'rh'">
+                    select c.rh_seq as apt_seq, c.mhouse_nm as apt_nm, c.sgg_cd, c.umd_nm, c.jibun, c.build_year,
+                           c.lon, c.lat, c.trade_count, c.rent_count,
+                           c.trade_count + c.rent_count as activity_count
+                    from estate.rh_complex c
+                    where c.geom is not null
+                    <choose>
+                        <when test="onlyKeys">
+                            and c.rh_seq in
+                            <foreach collection="keys" item="k" open="(" separator="," close=")">#{k}</foreach>
+                        </when>
+                        <otherwise>
+                            and ST_Intersects(c.geom, ST_MakeEnvelope(#{minX}, #{minY}, #{maxX}, #{maxY}, 3857))
+                        </otherwise>
+                    </choose>
+                    order by c.trade_count + c.rent_count desc
+                    limit #{limit}
+                </when>
+                <when test="type == 'sh'">
+                    select left(g.emd_cd, 5) || '-S' || g.emd_cd as apt_seq,
+                           g.emd_nm || ' 단독·다가구'            as apt_nm,
+                           left(g.emd_cd, 5)                     as sgg_cd,
+                           g.emd_nm                              as umd_nm,
+                           null::text                            as jibun,
+                           null::integer                         as build_year,
+                           ST_X(ST_PointOnSurface(g.geom))       as lon,
+                           ST_Y(ST_PointOnSurface(g.geom))       as lat,
+                           0::integer                            as trade_count,
+                           1::integer                            as rent_count,
+                           1::integer                            as activity_count
+                    from public.g_emd g
+                    where g.geom is not null
+                    <choose>
+                        <when test="onlyKeys">
+                            and (left(g.emd_cd, 5) || '-S' || g.emd_cd) in
+                            <foreach collection="keys" item="k" open="(" separator="," close=")">#{k}</foreach>
+                        </when>
+                        <otherwise>
+                            and g.geom &amp;&amp; ST_Transform(ST_MakeEnvelope(#{minX}, #{minY}, #{maxX}, #{maxY}, 3857), 4326)
+                            and ST_Intersects(ST_PointOnSurface(g.geom), ST_Transform(ST_MakeEnvelope(#{minX}, #{minY}, #{maxX}, #{maxY}, 3857), 4326))
+                        </otherwise>
+                    </choose>
                     limit #{limit}
                 </when>
                 <otherwise>
@@ -1133,33 +1537,60 @@
             </choose>
         ),
         byPyeong as (
-            select p.apt_seq,
-                   round(t.exclu_use_ar / 3.3058 / 0.75)::int             as pyeong,
-                   count(*)                                        as cnt,
-                   avg(t.deal_amount)                              as avg_amount,
-                   avg(t.deal_amount / nullif(t.exclu_use_ar, 0))  as per_m2,
-                   min(t.exclu_use_ar)                             as area_min,
-                   max(t.exclu_use_ar)                             as area_max
-            from picked p
             <choose>
-                <when test="offi">
-                    join estate.offi_trade t
+                <when test="type == 'sh'">
+                    select p.apt_seq,
+                           greatest(10, (round(t.total_floor_ar / 3.3058 / 10) * 10)::int) as pyeong,
+                           count(*)                                                        as cnt,
+                           avg(t.deal_amount)                                              as avg_amount,
+                           avg(t.deal_amount / nullif(t.total_floor_ar, 0))                as per_m2,
+                           min(t.total_floor_ar)                                           as area_min,
+                           max(t.total_floor_ar)                                           as area_max
+                    from picked p
+                    join estate.sh_trade t
                       on t.sgg_cd = p.sgg_cd
-                     and t.umd_nm = p.umd_nm
-                     and t.jibun is not distinct from p.jibun
-                     and t.offi_nm = p.apt_nm
+                     and (p.umd_nm = t.umd_nm or p.umd_nm = split_part(t.umd_nm, ' ', 1))
+                    where t.deal_amount is not null
+                    <include refid="ymFilter"><property name="alias" value="t."/></include>
+                    group by p.apt_seq, 2
                 </when>
                 <otherwise>
-                    join estate.apt_trade t
-                      on t.sgg_cd = p.sgg_cd
-                     and t.umd_nm = p.umd_nm
-                     and t.jibun  = p.jibun
-                     and t.apt_nm = p.apt_nm
+                    select p.apt_seq,
+                           round(t.exclu_use_ar / 3.3058 / 0.75)::int             as pyeong,
+                           count(*)                                        as cnt,
+                           avg(t.deal_amount)                              as avg_amount,
+                           avg(t.deal_amount / nullif(t.exclu_use_ar, 0))  as per_m2,
+                           min(t.exclu_use_ar)                             as area_min,
+                           max(t.exclu_use_ar)                             as area_max
+                    from picked p
+                    <choose>
+                        <when test="type == 'offi'">
+                            join estate.offi_trade t
+                              on t.sgg_cd = p.sgg_cd
+                             and t.umd_nm = p.umd_nm
+                             and t.jibun is not distinct from p.jibun
+                             and t.offi_nm = p.apt_nm
+                        </when>
+                        <when test="type == 'rh'">
+                            join estate.rh_trade t
+                              on t.sgg_cd = p.sgg_cd
+                             and t.umd_nm = p.umd_nm
+                             and t.jibun is not distinct from p.jibun
+                             and t.mhouse_nm = p.apt_nm
+                        </when>
+                        <otherwise>
+                            join estate.apt_trade t
+                              on t.sgg_cd = p.sgg_cd
+                             and t.umd_nm = p.umd_nm
+                             and t.jibun  = p.jibun
+                             and t.apt_nm = p.apt_nm
+                        </otherwise>
+                    </choose>
+                    where t.deal_amount is not null
+                    <include refid="ymFilter"><property name="alias" value="t."/></include>
+                    group by p.apt_seq, 2
                 </otherwise>
             </choose>
-            where t.deal_amount is not null
-            <include refid="ymFilter"><property name="alias" value="t."/></include>
-            group by p.apt_seq, 2
         ),
         summed as (
             select apt_seq,
@@ -1185,37 +1616,69 @@
             from picked p
             where p.trade_count = 0
               and p.rent_count &gt; 0
+            <if test="type == 'sh'">
+              and not exists (select 1 from summed s where s.apt_seq = p.apt_seq)
+            </if>
         ),
         rentByPyeong as (
-            select p.apt_seq,
-                   round(r.exclu_use_ar / 3.3058 / 0.75)::int                     as pyeong,
-                   count(*)                                                       as cnt,
-                   count(*) filter (where r.monthly_rent = 0)                     as jeonse_cnt,
-                   avg(r.deposit) filter (where r.monthly_rent = 0)               as jeonse_deposit,
-                   avg(r.deposit) filter (where r.monthly_rent &gt; 0)            as wolse_deposit,
-                   avg(r.monthly_rent) filter (where r.monthly_rent &gt; 0)       as wolse_monthly,
-                   min(r.exclu_use_ar)                                            as area_min,
-                   max(r.exclu_use_ar)                                            as area_max
-            from rentPicked p
             <choose>
-                <when test="offi">
-                    join estate.offi_rent r
+                <when test="type == 'sh'">
+                    select p.apt_seq,
+                           greatest(10, (round(r.total_floor_ar / 3.3058 / 10) * 10)::int) as pyeong,
+                           count(*)                                                        as cnt,
+                           count(*) filter (where coalesce(r.monthly_rent, 0) = 0)         as jeonse_cnt,
+                           avg(r.deposit) filter (where coalesce(r.monthly_rent, 0) = 0)   as jeonse_deposit,
+                           avg(r.deposit) filter (where coalesce(r.monthly_rent, 0) &gt; 0) as wolse_deposit,
+                           avg(r.monthly_rent) filter (where coalesce(r.monthly_rent, 0) &gt; 0) as wolse_monthly,
+                           min(r.total_floor_ar)                                           as area_min,
+                           max(r.total_floor_ar)                                           as area_max
+                    from rentPicked p
+                    join estate.sh_rent r
                       on r.sgg_cd = p.sgg_cd
-                     and r.umd_nm = p.umd_nm
-                     and r.jibun is not distinct from p.jibun
-                     and r.offi_nm = p.apt_nm
+                     and (p.umd_nm = r.umd_nm or p.umd_nm = split_part(r.umd_nm, ' ', 1))
+                    where r.deposit is not null
+                    <include refid="ymFilter"><property name="alias" value="r."/></include>
+                    group by p.apt_seq, 2
                 </when>
                 <otherwise>
-                    join estate.apt_rent r
-                      on r.sgg_cd = p.sgg_cd
-                     and r.umd_nm = p.umd_nm
-                     and r.jibun  = p.jibun
-                     and r.apt_nm = p.apt_nm
+                    select p.apt_seq,
+                           round(r.exclu_use_ar / 3.3058 / 0.75)::int                     as pyeong,
+                           count(*)                                                       as cnt,
+                           count(*) filter (where r.monthly_rent = 0)                     as jeonse_cnt,
+                           avg(r.deposit) filter (where r.monthly_rent = 0)               as jeonse_deposit,
+                           avg(r.deposit) filter (where r.monthly_rent &gt; 0)            as wolse_deposit,
+                           avg(r.monthly_rent) filter (where r.monthly_rent &gt; 0)       as wolse_monthly,
+                           min(r.exclu_use_ar)                                            as area_min,
+                           max(r.exclu_use_ar)                                            as area_max
+                    from rentPicked p
+                    <choose>
+                        <when test="type == 'offi'">
+                            join estate.offi_rent r
+                              on r.sgg_cd = p.sgg_cd
+                             and r.umd_nm = p.umd_nm
+                             and r.jibun is not distinct from p.jibun
+                             and r.offi_nm = p.apt_nm
+                        </when>
+                        <when test="type == 'rh'">
+                            join estate.rh_rent r
+                              on r.sgg_cd = p.sgg_cd
+                             and r.umd_nm = p.umd_nm
+                             and r.jibun is not distinct from p.jibun
+                             and r.mhouse_nm = p.apt_nm
+                        </when>
+                        <otherwise>
+                            join estate.apt_rent r
+                              on r.sgg_cd = p.sgg_cd
+                             and r.umd_nm = p.umd_nm
+                             and r.jibun  = p.jibun
+                             and r.apt_nm = p.apt_nm
+                        </otherwise>
+                    </choose>
+                    where r.deposit is not null
+                    <include refid="ymFilter"><property name="alias" value="r."/></include>
+                    group by p.apt_seq, 2
                 </otherwise>
             </choose>
-            where r.deposit is not null
-            <include refid="ymFilter"><property name="alias" value="r."/></include>
-            group by p.apt_seq, 2
         ),
         rentSummed as (
             select apt_seq,
@@ -1382,9 +1845,47 @@
           and c.offi_seq = #{aptSeq}
     </sql>
 
+    <sql id="rhTradeFrom">
+        from estate.rh_complex c
+        join estate.rh_trade t
+          on t.sgg_cd = c.sgg_cd
+         and t.umd_nm = c.umd_nm
+         and t.jibun is not distinct from c.jibun
+         and t.mhouse_nm = c.mhouse_nm
+        where c.sgg_cd = #{sggCd}
+          and c.rh_seq = #{aptSeq}
+    </sql>
+
+    <sql id="rhRentFrom">
+        from estate.rh_complex c
+        join estate.rh_rent t
+          on t.sgg_cd = c.sgg_cd
+         and t.umd_nm = c.umd_nm
+         and t.jibun is not distinct from c.jibun
+         and t.mhouse_nm = c.mhouse_nm
+        where c.sgg_cd = #{sggCd}
+          and c.rh_seq = #{aptSeq}
+    </sql>
+
+    <sql id="shTradeFrom">
+        from public.g_emd g
+        join estate.sh_trade t
+          on t.sgg_cd = #{sggCd}
+         and (g.emd_nm = t.umd_nm or g.emd_nm = split_part(t.umd_nm, ' ', 1))
+        where g.emd_cd = substring(#{aptSeq} from 8)
+    </sql>
+
+    <sql id="shRentFrom">
+        from public.g_emd g
+        join estate.sh_rent t
+          on t.sgg_cd = #{sggCd}
+         and (g.emd_nm = t.umd_nm or g.emd_nm = split_part(t.umd_nm, ' ', 1))
+        where g.emd_cd = substring(#{aptSeq} from 8)
+    </sql>
+
     <select id="selectComplexes" resultType="map">
         <choose>
-            <when test="offi">
+            <when test="type == 'offi'">
                 select c.offi_seq as apt_seq,
                        c.offi_nm  as apt_nm,
                        c.umd_nm,
@@ -1420,6 +1921,70 @@
                       and t.offi_nm = c.offi_nm
                 ) s on true
                 order by coalesce(s.deal_count, c.trade_count) desc
+            </when>
+            <when test="type == 'rh'">
+                select c.rh_seq    as apt_seq,
+                       c.mhouse_nm as apt_nm,
+                       c.umd_nm,
+                       c.jibun,
+                       c.build_year,
+                       coalesce(s.deal_count, c.trade_count) as deal_count,
+                       s.last_ym,
+                       s.avg_amount,
+                       c.lon,
+                       c.lat
+                from (
+                    select rh_seq, mhouse_nm, sgg_cd, umd_nm, jibun, build_year, trade_count, lon, lat
+                    from estate.rh_complex
+                    where sgg_cd = #{sggCd}
+                      and trade_count &gt; 0
+                    <if test="umdNm != null and umdNm != ''">
+                        and umd_nm = #{umdNm}
+                    </if>
+                    <if test="keyword != null and keyword != ''">
+                        and mhouse_nm ilike '%' || #{keyword} || '%'
+                    </if>
+                    order by trade_count desc
+                    limit #{limit}
+                ) c
+                left join lateral (
+                    select count(*)                              as deal_count,
+                           max(t.deal_year * 100 + t.deal_month) as last_ym,
+                           round(avg(t.deal_amount))             as avg_amount
+                    from estate.rh_trade t
+                    where t.sgg_cd = c.sgg_cd
+                      and t.umd_nm = c.umd_nm
+                      and t.jibun is not distinct from c.jibun
+                      and t.mhouse_nm = c.mhouse_nm
+                ) s on true
+                order by coalesce(s.deal_count, c.trade_count) desc
+            </when>
+            <when test="type == 'sh'">
+                select left(g.emd_cd, 5) || '-S' || g.emd_cd as apt_seq,
+                       g.emd_nm || ' 단독·다가구'            as apt_nm,
+                       g.emd_nm                              as umd_nm,
+                       null::text                            as jibun,
+                       null::integer                         as build_year,
+                       count(*)                              as deal_count,
+                       max(t.deal_year * 100 + t.deal_month) as last_ym,
+                       round(avg(t.deal_amount))             as avg_amount,
+                       ST_X(ST_PointOnSurface(g.geom))       as lon,
+                       ST_Y(ST_PointOnSurface(g.geom))       as lat
+                from public.g_emd g
+                join estate.sh_trade t
+                  on t.sgg_cd = #{sggCd}
+                 and (g.emd_nm = t.umd_nm or g.emd_nm = split_part(t.umd_nm, ' ', 1))
+                where g.emd_cd like #{sggCd} || '%'
+                  and g.geom is not null
+                <if test="umdNm != null and umdNm != ''">
+                    and g.emd_nm = #{umdNm}
+                </if>
+                <if test="keyword != null and keyword != ''">
+                    and (g.emd_nm || ' 단독·다가구') ilike '%' || #{keyword} || '%'
+                </if>
+                group by g.emd_cd, g.emd_nm, g.geom
+                order by count(*) desc
+                limit #{limit}
             </when>
             <otherwise>
                 select g.apt_seq,
@@ -1462,7 +2027,7 @@
     <!-- 단지 기본 정보. -->
     <select id="selectComplexSummary" resultType="map">
         <choose>
-            <when test="offi">
+            <when test="type == 'offi'">
                 select c.offi_seq                             as apt_seq,
                        max(c.offi_nm)                         as apt_nm,
                        max(c.umd_nm)                          as umd_nm,
@@ -1475,6 +2040,34 @@
                        0                                      as dong_count
                 <include refid="offiTradeFrom"/>
                 group by c.offi_seq
+            </when>
+            <when test="type == 'rh'">
+                select c.rh_seq                               as apt_seq,
+                       max(c.mhouse_nm)                       as apt_nm,
+                       max(c.umd_nm)                          as umd_nm,
+                       min(c.jibun)                           as jibun,
+                       max(c.road_addr)                       as road_nm,
+                       max(coalesce(t.build_year, c.build_year)) as build_year,
+                       count(*)                               as deal_count,
+                       min(t.deal_year * 100 + t.deal_month)  as first_ym,
+                       max(t.deal_year * 100 + t.deal_month)  as last_ym,
+                       0                                      as dong_count
+                <include refid="rhTradeFrom"/>
+                group by c.rh_seq
+            </when>
+            <when test="type == 'sh'">
+                select #{aptSeq}                              as apt_seq,
+                       max(g.emd_nm) || ' 단독·다가구'        as apt_nm,
+                       max(g.emd_nm)                          as umd_nm,
+                       null::text                             as jibun,
+                       null::text                             as road_nm,
+                       max(t.build_year)                      as build_year,
+                       count(*)                               as deal_count,
+                       min(t.deal_year * 100 + t.deal_month)  as first_ym,
+                       max(t.deal_year * 100 + t.deal_month)  as last_ym,
+                       0                                      as dong_count
+                <include refid="shTradeFrom"/>
+                group by g.emd_cd
             </when>
             <otherwise>
                 select t.apt_seq,
@@ -1497,12 +2090,23 @@
     <!-- 평형별 요약. -->
     <select id="selectComplexAreas" resultType="map">
         with rows as (
-            select round(t.exclu_use_ar / 3.3058 / 0.75) as pyeong,
-                   t.exclu_use_ar, t.deal_amount, t.floor,
-                   t.deal_year, t.deal_month, t.deal_day
             <choose>
-                <when test="offi"><include refid="offiTradeFrom"/></when>
-                <otherwise>from estate.apt_trade t <include refid="complexScope"/></otherwise>
+                <when test="type == 'sh'">
+                    select greatest(10, (round(t.total_floor_ar / 3.3058 / 10) * 10)::int) as pyeong,
+                           t.total_floor_ar as exclu_use_ar, t.deal_amount, null::integer as floor,
+                           t.deal_year, t.deal_month, t.deal_day
+                    <include refid="shTradeFrom"/>
+                </when>
+                <otherwise>
+                    select round(t.exclu_use_ar / 3.3058 / 0.75) as pyeong,
+                           t.exclu_use_ar, t.deal_amount, t.floor,
+                           t.deal_year, t.deal_month, t.deal_day
+                    <choose>
+                        <when test="type == 'offi'"><include refid="offiTradeFrom"/></when>
+                        <when test="type == 'rh'"><include refid="rhTradeFrom"/></when>
+                        <otherwise>from estate.apt_trade t <include refid="complexScope"/></otherwise>
+                    </choose>
+                </otherwise>
             </choose>
         ),
         agg as (
@@ -1531,7 +2135,7 @@
     <!-- 매매 거래가 없는 단지의 기본 정보(전월세 표에서). -->
     <select id="selectComplexRentSummary" resultType="map">
         <choose>
-            <when test="offi">
+            <when test="type == 'offi'">
                 select c.offi_seq                             as apt_seq,
                        max(c.offi_nm)                         as apt_nm,
                        max(c.umd_nm)                          as umd_nm,
@@ -1545,6 +2149,36 @@
                        0                                      as dong_count
                 <include refid="offiRentFrom"/>
                 group by c.offi_seq
+            </when>
+            <when test="type == 'rh'">
+                select c.rh_seq                               as apt_seq,
+                       max(c.mhouse_nm)                       as apt_nm,
+                       max(c.umd_nm)                          as umd_nm,
+                       min(c.jibun)                           as jibun,
+                       max(c.road_addr)                       as road_nm,
+                       max(coalesce(t.build_year, c.build_year)) as build_year,
+                       0                                      as deal_count,
+                       count(*)                               as rent_count,
+                       min(t.deal_year * 100 + t.deal_month)  as first_ym,
+                       max(t.deal_year * 100 + t.deal_month)  as last_ym,
+                       0                                      as dong_count
+                <include refid="rhRentFrom"/>
+                group by c.rh_seq
+            </when>
+            <when test="type == 'sh'">
+                select #{aptSeq}                              as apt_seq,
+                       max(g.emd_nm) || ' 단독·다가구'        as apt_nm,
+                       max(g.emd_nm)                          as umd_nm,
+                       null::text                             as jibun,
+                       null::text                             as road_nm,
+                       max(t.build_year)                      as build_year,
+                       0                                      as deal_count,
+                       count(*)                               as rent_count,
+                       min(t.deal_year * 100 + t.deal_month)  as first_ym,
+                       max(t.deal_year * 100 + t.deal_month)  as last_ym,
+                       0                                      as dong_count
+                <include refid="shRentFrom"/>
+                group by g.emd_cd
             </when>
             <otherwise>
                 select t.apt_seq,
@@ -1568,12 +2202,23 @@
     <!-- 매매 거래가 없는 단지의 평형 목록(전월세 표에서). -->
     <select id="selectComplexRentAreas" resultType="map">
         with rows as (
-            select round(t.exclu_use_ar / 3.3058 / 0.75) as pyeong,
-                   t.exclu_use_ar, t.deposit, t.monthly_rent, t.floor,
-                   t.deal_year, t.deal_month, t.deal_day
             <choose>
-                <when test="offi"><include refid="offiRentFrom"/></when>
-                <otherwise>from estate.apt_rent t <include refid="complexRentScope"/></otherwise>
+                <when test="type == 'sh'">
+                    select greatest(10, (round(t.total_floor_ar / 3.3058 / 10) * 10)::int) as pyeong,
+                           t.total_floor_ar as exclu_use_ar, t.deposit, t.monthly_rent, null::integer as floor,
+                           t.deal_year, t.deal_month, t.deal_day
+                    <include refid="shRentFrom"/>
+                </when>
+                <otherwise>
+                    select round(t.exclu_use_ar / 3.3058 / 0.75) as pyeong,
+                           t.exclu_use_ar, t.deposit, t.monthly_rent, t.floor,
+                           t.deal_year, t.deal_month, t.deal_day
+                    <choose>
+                        <when test="type == 'offi'"><include refid="offiRentFrom"/></when>
+                        <when test="type == 'rh'"><include refid="rhRentFrom"/></when>
+                        <otherwise>from estate.apt_rent t <include refid="complexRentScope"/></otherwise>
+                    </choose>
+                </otherwise>
             </choose>
         ),
         agg as (
@@ -1612,14 +2257,19 @@
                percentile_cont(0.5) within group (order by t.deal_amount) as median_amount,
                min(t.deal_amount)                                        as min_amount,
                max(t.deal_amount)                                        as max_amount,
-               round(avg(t.exclu_use_ar), 2)                             as avg_area,
-               round(avg(t.deal_amount / nullif(t.exclu_use_ar, 0)), 1)   as avg_amount_per_m2
+               round(avg(<include refid="areaCol"><property name="alias" value="t."/></include>), 2)                             as avg_area,
+               round(avg(t.deal_amount / nullif(<include refid="areaCol"><property name="alias" value="t."/></include>, 0)), 1)   as avg_amount_per_m2
         <choose>
-            <when test="offi"><include refid="offiTradeFrom"/></when>
+            <when test="type == 'offi'"><include refid="offiTradeFrom"/></when>
+            <when test="type == 'rh'"><include refid="rhTradeFrom"/></when>
+            <when test="type == 'sh'"><include refid="shTradeFrom"/></when>
             <otherwise>from estate.apt_trade t <include refid="complexScope"/></otherwise>
         </choose>
         <if test="pyeong != null">
-            and round(t.exclu_use_ar / 3.3058 / 0.75) = #{pyeong}
+            and <choose>
+                    <when test="type == 'sh'">greatest(10, (round(t.total_floor_ar / 3.3058 / 10) * 10)::int)</when>
+                    <otherwise>round(t.exclu_use_ar / 3.3058 / 0.75)</otherwise>
+                </choose> = #{pyeong}
         </if>
         <include refid="ymFilter"><property name="alias" value="t."/></include>
         group by t.deal_year, t.deal_month
@@ -1636,9 +2286,11 @@
                round(avg(t.deposit) filter (where coalesce(t.monthly_rent, 0) = 0))    as avg_jeonse_deposit,
                round(avg(t.deposit) filter (where coalesce(t.monthly_rent, 0) &gt; 0)) as avg_wolse_deposit,
                round(avg(t.monthly_rent) filter (where coalesce(t.monthly_rent, 0) &gt; 0)) as avg_monthly_rent,
-               round(avg(t.exclu_use_ar), 2)                                          as avg_area
+               round(avg(<include refid="areaCol"><property name="alias" value="t."/></include>), 2)                                          as avg_area
         <choose>
-            <when test="offi"><include refid="offiRentFrom"/></when>
+            <when test="type == 'offi'"><include refid="offiRentFrom"/></when>
+            <when test="type == 'rh'"><include refid="rhRentFrom"/></when>
+            <when test="type == 'sh'"><include refid="shRentFrom"/></when>
             <otherwise>
                 from estate.apt_rent t
                 where t.sgg_cd = #{sggCd}
@@ -1649,7 +2301,10 @@
             </otherwise>
         </choose>
         <if test="pyeong != null">
-            and round(t.exclu_use_ar / 3.3058 / 0.75) = #{pyeong}
+            and <choose>
+                    <when test="type == 'sh'">greatest(10, (round(t.total_floor_ar / 3.3058 / 10) * 10)::int)</when>
+                    <otherwise>round(t.exclu_use_ar / 3.3058 / 0.75)</otherwise>
+                </choose> = #{pyeong}
         </if>
         <include refid="ymFilter"><property name="alias" value="t."/></include>
         group by t.deal_year, t.deal_month
@@ -1659,13 +2314,19 @@
     <!-- 단지(평형) 전월세 거래 목록. -->
     <select id="selectComplexRentTrades" resultType="map">
         select t.deal_year, t.deal_month, t.deal_day,
-               t.exclu_use_ar, t.floor,
-               round(t.exclu_use_ar / 3.3058 / 0.75) as pyeong,
+               <include refid="areaCol"><property name="alias" value="t."/></include> as exclu_use_ar,
+               <choose><when test="type == 'sh'">null::integer as floor</when><otherwise>t.floor</otherwise></choose>,
+               <choose>
+                   <when test="type == 'sh'">greatest(10, (round(t.total_floor_ar / 3.3058 / 10) * 10)::int)</when>
+                   <otherwise>round(t.exclu_use_ar / 3.3058 / 0.75)</otherwise>
+               </choose> as pyeong,
                t.deposit, t.monthly_rent,
                t.contract_term, t.contract_type,
                t.pre_deposit, t.pre_monthly_rent
         <choose>
-            <when test="offi"><include refid="offiRentFrom"/></when>
+            <when test="type == 'offi'"><include refid="offiRentFrom"/></when>
+            <when test="type == 'rh'"><include refid="rhRentFrom"/></when>
+            <when test="type == 'sh'"><include refid="shRentFrom"/></when>
             <otherwise>
                 from estate.apt_rent t
                 where t.sgg_cd = #{sggCd}
@@ -1676,7 +2337,10 @@
             </otherwise>
         </choose>
         <if test="pyeong != null">
-            and round(t.exclu_use_ar / 3.3058 / 0.75) = #{pyeong}
+            and <choose>
+                    <when test="type == 'sh'">greatest(10, (round(t.total_floor_ar / 3.3058 / 10) * 10)::int)</when>
+                    <otherwise>round(t.exclu_use_ar / 3.3058 / 0.75)</otherwise>
+                </choose> = #{pyeong}
         </if>
         order by t.deal_year desc, t.deal_month desc, t.deal_day desc, t.deposit desc
         limit #{limit}
@@ -1685,73 +2349,168 @@
     <!-- 단지(평형) 최근 거래 목록. -->
     <select id="selectComplexTrades" resultType="map">
         select t.deal_year, t.deal_month, t.deal_day,
-               t.exclu_use_ar, t.floor,
-               <choose><when test="offi">null::text as apt_dong</when><otherwise>t.apt_dong</otherwise></choose>,
-               round(t.exclu_use_ar / 3.3058 / 0.75) as pyeong,
+               <include refid="areaCol"><property name="alias" value="t."/></include> as exclu_use_ar,
+               <choose><when test="type == 'sh'">null::integer as floor</when><otherwise>t.floor</otherwise></choose>,
+               <choose>
+                   <when test="type == 'apt'">t.apt_dong</when>
+                   <when test="type == 'sh'">t.house_type as apt_dong</when>
+                   <otherwise>null::text as apt_dong</otherwise>
+               </choose>,
+               <choose>
+                   <when test="type == 'sh'">greatest(10, (round(t.total_floor_ar / 3.3058 / 10) * 10)::int)</when>
+                   <otherwise>round(t.exclu_use_ar / 3.3058 / 0.75)</otherwise>
+               </choose> as pyeong,
                t.deal_amount, t.dealing_gbn, t.cdeal_type,
-               round(t.deal_amount / nullif(t.exclu_use_ar, 0), 1) as amount_per_m2
+               round(t.deal_amount / nullif(<include refid="areaCol"><property name="alias" value="t."/></include>, 0), 1) as amount_per_m2
         <choose>
-            <when test="offi"><include refid="offiTradeFrom"/></when>
+            <when test="type == 'offi'"><include refid="offiTradeFrom"/></when>
+            <when test="type == 'rh'"><include refid="rhTradeFrom"/></when>
+            <when test="type == 'sh'"><include refid="shTradeFrom"/></when>
             <otherwise>from estate.apt_trade t <include refid="complexScope"/></otherwise>
         </choose>
         <if test="pyeong != null">
-            and round(t.exclu_use_ar / 3.3058 / 0.75) = #{pyeong}
+            and <choose>
+                    <when test="type == 'sh'">greatest(10, (round(t.total_floor_ar / 3.3058 / 10) * 10)::int)</when>
+                    <otherwise>round(t.exclu_use_ar / 3.3058 / 0.75)</otherwise>
+                </choose> = #{pyeong}
         </if>
         order by t.deal_year desc, t.deal_month desc, t.deal_day desc, t.deal_amount desc
         limit #{limit}
     </select>
 
     <select id="selectTrades" resultType="map">
-        select t.sgg_cd,
-               coalesce(g.sgg_nm, t.sgg_cd) as sgg_nm,
-               t.umd_nm,
-               <choose><when test="offi">t.offi_nm as apt_nm, null::text as apt_dong</when><otherwise>t.apt_nm, t.apt_dong</otherwise></choose>,
-               t.jibun,
-               t.exclu_use_ar, t.floor, t.build_year,
-               t.deal_year, t.deal_month, t.deal_day,
-               t.deal_amount, t.dealing_gbn, t.cdeal_type,
-               round(t.deal_amount / nullif(t.exclu_use_ar, 0), 1) as amount_per_m2
-        from <choose><when test="offi">estate.offi_trade</when><otherwise>estate.apt_trade</otherwise></choose> t
-        left join public.g_sgg g on g.sgg_cd = t.sgg_cd
-        where 1 = 1
-        <if test="sggCd != null and sggCd != ''">
-            and t.sgg_cd = #{sggCd}
-        </if>
-        <include refid="ymFilter"><property name="alias" value="t."/></include>
-        <if test="umdNm != null and umdNm != ''">
-            and t.umd_nm = #{umdNm}
-        </if>
-        <if test="aptNm != null and aptNm != ''">
-            and <choose><when test="offi">t.offi_nm</when><otherwise>t.apt_nm</otherwise></choose> ilike '%' || #{aptNm} || '%'
-        </if>
-        order by t.deal_year desc, t.deal_month desc, t.deal_day desc, t.deal_amount desc
-        limit #{limit}
+        <choose>
+            <when test="type == 'villa'">
+                select u.sgg_cd,
+                       coalesce(g.sgg_nm, u.sgg_cd) as sgg_nm,
+                       u.umd_nm,
+                       u.apt_nm,
+                       null::text as apt_dong,
+                       u.jibun,
+                       u.exclu_use_ar, u.floor, u.build_year,
+                       u.deal_year, u.deal_month, u.deal_day,
+                       u.deal_amount, u.dealing_gbn, u.cdeal_type,
+                       round(u.deal_amount / nullif(u.exclu_use_ar, 0), 1) as amount_per_m2
+                from (
+                    (select sgg_cd, umd_nm, mhouse_nm as apt_nm, jibun, exclu_use_ar, floor, build_year,
+                            deal_year, deal_month, deal_day, deal_amount, dealing_gbn, cdeal_type
+                       from estate.rh_trade
+                      where 1 = 1
+                     <if test="sggCd != null and sggCd != ''">and sgg_cd = #{sggCd}</if>
+                     <include refid="ymFilter"><property name="alias" value=""/></include>
+                     <if test="umdNm != null and umdNm != ''">and umd_nm = #{umdNm}</if>
+                     <if test="aptNm != null and aptNm != ''">and mhouse_nm ilike '%' || #{aptNm} || '%'</if>
+                      order by deal_year desc, deal_month desc, deal_day desc, deal_amount desc
+                      limit #{limit})
+                    union all
+                    (select sgg_cd, umd_nm, coalesce(house_type, '단독·다가구') as apt_nm, jibun,
+                            total_floor_ar as exclu_use_ar, null::integer as floor, build_year,
+                            deal_year, deal_month, deal_day, deal_amount, dealing_gbn, cdeal_type
+                       from estate.sh_trade
+                      where 1 = 1
+                     <if test="sggCd != null and sggCd != ''">and sgg_cd = #{sggCd}</if>
+                     <include refid="ymFilter"><property name="alias" value=""/></include>
+                     <if test="umdNm != null and umdNm != ''">and umd_nm = #{umdNm}</if>
+                     <if test="aptNm != null and aptNm != ''">and coalesce(house_type, '') ilike '%' || #{aptNm} || '%'</if>
+                      order by deal_year desc, deal_month desc, deal_day desc, deal_amount desc
+                      limit #{limit})
+                ) u
+                left join public.g_sgg g on g.sgg_cd = u.sgg_cd
+                order by u.deal_year desc, u.deal_month desc, u.deal_day desc, u.deal_amount desc
+                limit #{limit}
+            </when>
+            <otherwise>
+                select t.sgg_cd,
+                       coalesce(g.sgg_nm, t.sgg_cd) as sgg_nm,
+                       t.umd_nm,
+                       <choose>
+                           <when test="type == 'offi'">t.offi_nm as apt_nm, null::text as apt_dong</when>
+                           <when test="type == 'rh'">t.mhouse_nm as apt_nm, null::text as apt_dong</when>
+                           <when test="type == 'sh'">coalesce(t.house_type, '단독·다가구') as apt_nm, null::text as apt_dong</when>
+                           <otherwise>t.apt_nm, t.apt_dong</otherwise>
+                       </choose>,
+                       t.jibun,
+                       <include refid="areaCol"><property name="alias" value="t."/></include> as exclu_use_ar,
+                       <choose><when test="type == 'sh'">null::integer as floor</when><otherwise>t.floor</otherwise></choose>,
+                       t.build_year,
+                       t.deal_year, t.deal_month, t.deal_day,
+                       t.deal_amount, t.dealing_gbn, t.cdeal_type,
+                       round(t.deal_amount / nullif(<include refid="areaCol"><property name="alias" value="t."/></include>, 0), 1) as amount_per_m2
+                from <include refid="tradeTable"/> t
+                left join public.g_sgg g on g.sgg_cd = t.sgg_cd
+                where 1 = 1
+                <if test="sggCd != null and sggCd != ''">
+                    and t.sgg_cd = #{sggCd}
+                </if>
+                <include refid="ymFilter"><property name="alias" value="t."/></include>
+                <if test="umdNm != null and umdNm != ''">
+                    and t.umd_nm = #{umdNm}
+                </if>
+                <if test="aptNm != null and aptNm != ''">
+                    and <choose>
+                            <when test="type == 'offi'">t.offi_nm</when>
+                            <when test="type == 'rh'">t.mhouse_nm</when>
+                            <when test="type == 'sh'">coalesce(t.house_type, '')</when>
+                            <otherwise>t.apt_nm</otherwise>
+                        </choose> ilike '%' || #{aptNm} || '%'
+                </if>
+                order by t.deal_year desc, t.deal_month desc, t.deal_day desc, t.deal_amount desc
+                limit #{limit}
+            </otherwise>
+        </choose>
     </select>
 
     <!-- 거래가 너무 적은 지역은 평균이 튀므로 10건 이상만 센다. -->
     <select id="selectTradeRanking" resultType="map">
-        select t.sgg_cd,
-               coalesce(g.sgg_nm, t.sgg_cd) as sgg_nm,
-               count(*)                     as deal_count,
-               round(avg(t.deal_amount))    as avg_amount,
-               round(avg(t.deal_amount / nullif(t.exclu_use_ar, 0)), 1) as avg_amount_per_m2
-        from <choose><when test="offi">estate.offi_trade</when><otherwise>estate.apt_trade</otherwise></choose> t
-        left join public.g_sgg g on g.sgg_cd = t.sgg_cd
-        where t.deal_amount is not null
-        <if test="sidoCd != null and sidoCd != ''">
-            <!-- 앞 2자리로 자르면(substring) 인덱스를 못 타므로 코드 범위로 좁힌다 -->
-            and t.sgg_cd between #{sidoCd} || '000' and #{sidoCd} || '999'
-        </if>
-        <include refid="ymFilter"><property name="alias" value="t."/></include>
-        group by t.sgg_cd, g.sgg_nm
-        having count(*) &gt;= 10
-        order by avg_amount desc
-        limit #{limit}
+        <choose>
+            <when test="type == 'villa'">
+                select u.sgg_cd,
+                       coalesce(g.sgg_nm, u.sgg_cd) as sgg_nm,
+                       count(*)                     as deal_count,
+                       round(avg(u.deal_amount))    as avg_amount,
+                       round(avg(u.deal_amount / nullif(u.area, 0)), 1) as avg_amount_per_m2
+                from (
+                    select sgg_cd, deal_amount, exclu_use_ar as area from estate.rh_trade
+                     where deal_amount is not null
+                    <if test="sidoCd != null and sidoCd != ''">and sgg_cd between #{sidoCd} || '000' and #{sidoCd} || '999'</if>
+                    <include refid="ymFilter"><property name="alias" value=""/></include>
+                    union all
+                    select sgg_cd, deal_amount, total_floor_ar as area from estate.sh_trade
+                     where deal_amount is not null
+                    <if test="sidoCd != null and sidoCd != ''">and sgg_cd between #{sidoCd} || '000' and #{sidoCd} || '999'</if>
+                    <include refid="ymFilter"><property name="alias" value=""/></include>
+                ) u
+                left join public.g_sgg g on g.sgg_cd = u.sgg_cd
+                group by u.sgg_cd, g.sgg_nm
+                having count(*) &gt;= 10
+                order by avg_amount desc
+                limit #{limit}
+            </when>
+            <otherwise>
+                select t.sgg_cd,
+                       coalesce(g.sgg_nm, t.sgg_cd) as sgg_nm,
+                       count(*)                     as deal_count,
+                       round(avg(t.deal_amount))    as avg_amount,
+                       round(avg(t.deal_amount / nullif(<include refid="areaCol"><property name="alias" value="t."/></include>, 0)), 1) as avg_amount_per_m2
+                from <include refid="tradeTable"/> t
+                left join public.g_sgg g on g.sgg_cd = t.sgg_cd
+                where t.deal_amount is not null
+                <if test="sidoCd != null and sidoCd != ''">
+                    <!-- 앞 2자리로 자르면(substring) 인덱스를 못 타므로 코드 범위로 좁힌다 -->
+                    and t.sgg_cd between #{sidoCd} || '000' and #{sidoCd} || '999'
+                </if>
+                <include refid="ymFilter"><property name="alias" value="t."/></include>
+                group by t.sgg_cd, g.sgg_nm
+                having count(*) &gt;= 10
+                order by avg_amount desc
+                limit #{limit}
+            </otherwise>
+        </choose>
     </select>
 
     <select id="selectComplexNameIndex" resultType="map">
         <choose>
-            <when test="offi">
+            <when test="type == 'offi'">
                 select c.offi_seq as apt_seq,
                        c.offi_nm  as apt_nm,
                        c.sgg_cd,
@@ -1769,6 +2528,45 @@
                 from estate.offi_complex c
                 left join public.g_sgg g on g.sgg_cd = c.sgg_cd
                 where c.offi_nm is not null and c.offi_nm != ''
+            </when>
+            <when test="type == 'rh'">
+                select c.rh_seq    as apt_seq,
+                       c.mhouse_nm as apt_nm,
+                       c.sgg_cd,
+                       coalesce(g.sgg_nm, c.sgg_cd) as sgg_nm,
+                       c.umd_nm,
+                       c.jibun,
+                       c.road_addr                  as road_nm,
+                       null::text                   as road_nm_bonbun,
+                       null::text                   as road_nm_bubun,
+                       c.build_year,
+                       c.lon,
+                       c.lat,
+                       coalesce(c.trade_count, 0) as trade_count,
+                       coalesce(c.rent_count, 0)  as rent_count
+                from estate.rh_complex c
+                left join public.g_sgg g on g.sgg_cd = c.sgg_cd
+                where c.mhouse_nm is not null and c.mhouse_nm != ''
+            </when>
+            <when test="type == 'sh'">
+                select left(g.emd_cd, 5) || '-S' || g.emd_cd as apt_seq,
+                       g.emd_nm || ' 단독·다가구'            as apt_nm,
+                       left(g.emd_cd, 5)                     as sgg_cd,
+                       coalesce(s.sgg_nm, left(g.emd_cd, 5)) as sgg_nm,
+                       g.emd_nm                              as umd_nm,
+                       null::text                            as jibun,
+                       null::text                            as road_nm,
+                       null::text                            as road_nm_bonbun,
+                       null::text                            as road_nm_bubun,
+                       null::integer                         as build_year,
+                       ST_X(ST_PointOnSurface(g.geom))       as lon,
+                       ST_Y(ST_PointOnSurface(g.geom))       as lat,
+                       10                                    as trade_count,
+                       10                                    as rent_count
+                from public.g_emd g
+                left join public.g_sgg s on s.sgg_cd = left(g.emd_cd, 5)
+                where g.geom is not null
+                  and g.emd_nm is not null and g.emd_nm != ''
             </when>
             <otherwise>
                 select c.apt_seq,

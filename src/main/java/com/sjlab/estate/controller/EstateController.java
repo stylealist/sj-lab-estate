@@ -493,13 +493,12 @@ public class EstateController {
         Map<String, Object> info = estateService.findPropertyType(propertyType);
         if (info.isEmpty()) {
             throw new BadRequestException(
-                    "UNKNOWN_PROPERTY_TYPE", "매물 종류는 apt, offi, villa 중 하나입니다.");
+                    "UNKNOWN_PROPERTY_TYPE", "매물 종류는 apt, offi, villa, rh, sh 중 하나입니다.");
         }
         if (!Boolean.TRUE.equals(info.get("available"))) {
             throw new NotReadyException(
                     "PROPERTY_TYPE_NOT_READY",
-                    info.get("label")
-                            + " 실거래는 아직 서비스 준비 중입니다. 현재는 아파트만 조회할 수 있습니다.");
+                    info.get("label") + " 실거래는 아직 서비스 준비 중입니다.");
         }
     }
 
