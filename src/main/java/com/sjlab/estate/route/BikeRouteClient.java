@@ -12,6 +12,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import com.sjlab.estate.integration.IntegrationMeter;
 import org.springframework.boot.web.client.RestTemplateBuilder;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
@@ -45,15 +46,23 @@ public class BikeRouteClient {
     private final String url;
     private final AtomicInteger calls = new AtomicInteger();
     private volatile LocalDate callDay = LocalDate.now();
+    private final IntegrationMeter meter;
+
+    /** 관리자 페이지 "외부 연동" 탭의 이름(2026-12-23). */
+    static final String METER_ID = "osm-bike";
 
     public BikeRouteClient(
             RestTemplateBuilder builder,
-            @Value("${estate.bike.url:https://routing.openstreetmap.de/routed-bike/route/v1/driving}") String url) {
+            @Value("${estate.bike.url:https://routing.openstreetmap.de/routed-bike/route/v1/driving}") String url,
+            IntegrationMeter meter) {
         this.restTemplate = builder
                 .setConnectTimeout(Duration.ofSeconds(3))
                 .setReadTimeout(Duration.ofSeconds(10))
                 .build();
         this.url = url;
+        this.meter = meter;
+        meter.register(METER_ID, "자전거 길(OSRM)", "OpenStreetMap · FOSSGIS",
+                "자전거 길찾기(키 없음)", this::isConfigured, DAILY_LEGS);
     }
 
     public boolean isConfigured() {
@@ -61,6 +70,11 @@ public class BikeRouteClient {
     }
 
     public TmapClient.Leg route(double fromLon, double fromLat, double toLon, double toLat) {
+        // 우리 한도(DAILY_LIMIT)에 걸린 것은 부르지 않은 것이라 기록에서 빠진다
+        return meter.track(METER_ID, () -> routeOnce(fromLon, fromLat, toLon, toLat));
+    }
+
+    private TmapClient.Leg routeOnce(double fromLon, double fromLat, double toLon, double toLat) {
         LocalDate today = LocalDate.now();
         if (!today.equals(callDay)) {
             callDay = today;

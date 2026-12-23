@@ -17,6 +17,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import com.sjlab.estate.integration.IntegrationMeter;
 import org.springframework.boot.web.client.RestTemplateBuilder;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpStatusCodeException;
@@ -61,19 +62,27 @@ public class TagoTimetableClient implements IntercityPlanner.Timetables {
     /** 활용신청 전 키(403 · 코드 30)면 한 시간 동안 묻지 않는다. */
     private volatile long blockedUntil = 0;
     private volatile boolean firstLogged = false;
+    private final IntegrationMeter meter;
+
+    /** 관리자 페이지 "외부 연동" 탭의 이름(2026-12-23). */
+    static final String METER_ID = "tago";
 
     private record Cached(long at, List<IntercityPlanner.Departure> rows) {}
 
     public TagoTimetableClient(
             RestTemplateBuilder builder,
             @Value("${estate.transit.service-key:}") String serviceKey,
-            @Value("${estate.transit.tago-url:https://apis.data.go.kr/1613000}") String baseUrl) {
+            @Value("${estate.transit.tago-url:https://apis.data.go.kr/1613000}") String baseUrl,
+            IntegrationMeter meter) {
         this.restTemplate = builder
                 .setConnectTimeout(Duration.ofSeconds(3))
                 .setReadTimeout(Duration.ofSeconds(8))
                 .build();
         this.serviceKey = serviceKey == null ? "" : serviceKey.trim();
         this.baseUrl = baseUrl;
+        this.meter = meter;
+        meter.register(METER_ID, "TAGO 열차 · 고속버스 시각표", "공공데이터포털",
+                "먼 거리 길찾기의 기차 · 고속버스 편", () -> !this.serviceKey.isEmpty(), DAILY_CALLS);
     }
 
     @Override
@@ -100,17 +109,25 @@ public class TagoTimetableClient implements IntercityPlanner.Timetables {
                 : "/ExpBusInfo/GetStrtpntAlocFndExpbusInfo?depTerminalId=" + depId + "&arrTerminalId=" + arrId)
                 + "&depPlandTime=" + DAY.format(day) + "&numOfRows=300&pageNo=1&_type=json&serviceKey=" + encodedKey();
         String body;
+        long t0 = IntegrationMeter.start();
         try {
             body = restTemplate.getForObject(URI.create(url), String.class);
         } catch (HttpStatusCodeException e) {
             int status = e.getStatusCode().value();
             log.warn("{} 시각표 실패: HTTP {}", train ? "열차" : "고속버스", status);
-            if (status == 401 || status == 403) blockedUntil = now + 60 * 60 * 1000L;
+            meter.failStatus(METER_ID, t0, status);
+            if (status == 401 || status == 403) {
+                blockedUntil = now + 60 * 60 * 1000L;
+                meter.block(METER_ID, blockedUntil, "KEY_REJECTED");
+            }
             return List.of();
         } catch (RestClientException e) {
             log.warn("{} 시각표 실패: {}", train ? "열차" : "고속버스", e.getClass().getSimpleName());
+            meter.failException(METER_ID, t0, e);
             return List.of();
         }
+        // 포털 문지기 오류(키 미등록 · 한도)는 200 으로 오기도 한다 — 빈 시각표와 가르려고 코드만 본다
+        meter.record(METER_ID, t0, gateCode(body), 0);
         List<IntercityPlanner.Departure> rows = parse(mode, body);
         if (!firstLogged) {
             firstLogged = true;
@@ -124,6 +141,32 @@ public class TagoTimetableClient implements IntercityPlanner.Timetables {
     private String encodedKey() {
         // 포털이 주는 키는 이미 인코딩된 꼴(%2B …)과 풀린 꼴 두 가지다 — 이미 인코딩됐으면 그대로 쓴다
         return serviceKey.contains("%") ? serviceKey : URLEncoder.encode(serviceKey, StandardCharsets.UTF_8);
+    }
+
+    /**
+     * 공공데이터포털 문지기 오류 코드 → 기록용 이유. {@code <returnReasonCode>30</returnReasonCode>}(XML) 이나
+     * {@code response.header.resultCode}(JSON)를 본다. 정상 · 결과 없음이면 null.
+     */
+    static String gateCode(String body) {
+        if (body == null) return null;
+        String code = null;
+        java.util.regex.Matcher xml = java.util.regex.Pattern.compile("<returnReasonCode>\\s*(\\d+)\\s*<").matcher(body);
+        if (xml.find()) {
+            code = xml.group(1);
+        } else {
+            try {
+                String json = JSON.readTree(body).path("response").path("header").path("resultCode").asText("");
+                if (!json.isEmpty()) code = json;
+            } catch (Exception ignored) {
+                return null;
+            }
+        }
+        if (code == null) return null;
+        if ("22".equals(code)) return "QUOTA_EXCEEDED";
+        if ("30".equals(code) || "31".equals(code) || "32".equals(code) || "20".equals(code) || "12".equals(code)) {
+            return "KEY_REJECTED";
+        }
+        return null;
     }
 
     /** 응답 → 출발 시각 순서의 목록. 읽지 못하면 빈 목록이다(길찾기 전체를 막지 않는다). */

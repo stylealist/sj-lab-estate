@@ -1,5 +1,6 @@
 package com.sjlab.estate.route;
 
+import com.sjlab.estate.integration.IntegrationMeter;
 import com.sjlab.estate.controller.EstateController;
 import java.time.LocalDate;
 import java.time.ZoneId;
@@ -87,6 +88,8 @@ public class RouteService {
     private final TransitShapes shapes;
     private final IntercityPlanner intercity;
     private final BikeRouteClient bike;
+    /** 키가 막혀 쉬는 동안을 관리자 페이지 "외부 연동" 탭에 알린다(2026-12-23). */
+    private final IntegrationMeter meter;
     /** 기차 · 고속버스 경로의 역까지 · 역에서 길(카카오). 같은 역을 오가는 일이 많아 30분 담아 둔다. */
     private final Map<String, CachedLeg> intercityLegs = new ConcurrentHashMap<>();
     private final AtomicInteger kakaoTotal = new AtomicInteger();
@@ -112,7 +115,8 @@ public class RouteService {
     private volatile LocalDate usageDay = LocalDate.now(SEOUL);
 
     public RouteService(TmapClient tmap, SeoulTransitClient transit, KakaoTransitClient kakao, TransitShapes shapes,
-            IntercityPlanner intercity, BikeRouteClient bike) {
+            IntercityPlanner intercity, BikeRouteClient bike, IntegrationMeter meter) {
+        this.meter = meter;
         this.intercity = intercity;
         this.bike = bike;
         this.kakao = kakao;
@@ -192,8 +196,10 @@ public class RouteService {
                 if ("KEY_REJECTED".equals(e.code())) {
                     if (now >= kakaoBlockedUntil) log.warn("카카오 대중교통 키가 막혀 10분 동안 서울시로 묻습니다.");
                     kakaoBlockedUntil = now + 10 * 60 * 1000L;
+                    meter.block(KakaoTransitClient.METER_ID, kakaoBlockedUntil, "KEY_REJECTED");
                 } else if ("QUOTA_EXCEEDED".equals(e.code())) {
                     kakaoTotal.set(KAKAO_TRANSIT_DAILY + 1); // 날이 바뀌면 rollDay 가 되살린다
+                    meter.block(KakaoTransitClient.METER_ID, IntegrationMeter.nextMidnightMs(), "QUOTA_EXCEEDED");
                 }
             }
         }
@@ -264,8 +270,13 @@ public class RouteService {
                             fare instanceof Number number ? number.intValue() : null, rides, false);
                 }
             } catch (SeoulTransitClient.TransitException e) {
-                if ("KEY_REJECTED".equals(e.code())) kakaoBlockedUntil = now + 10 * 60 * 1000L;
-                else if ("QUOTA_EXCEEDED".equals(e.code())) kakaoTotal.set(KAKAO_TRANSIT_DAILY + 1);
+                if ("KEY_REJECTED".equals(e.code())) {
+                    kakaoBlockedUntil = now + 10 * 60 * 1000L;
+                    meter.block(KakaoTransitClient.METER_ID, kakaoBlockedUntil, "KEY_REJECTED");
+                } else if ("QUOTA_EXCEEDED".equals(e.code())) {
+                    kakaoTotal.set(KAKAO_TRANSIT_DAILY + 1);
+                    meter.block(KakaoTransitClient.METER_ID, IntegrationMeter.nextMidnightMs(), "QUOTA_EXCEEDED");
+                }
             }
         }
         if (leg == null) {
@@ -436,6 +447,7 @@ public class RouteService {
             if ("KEY_REJECTED".equals(e.code())) {
                 if (now >= busLineBlockedUntil) log.info("서울 버스 노선정보조회 활용신청 전이라 버스 길은 차 길로 어림합니다.");
                 busLineBlockedUntil = now + 60 * 60 * 1000L;
+                meter.block(SeoulTransitClient.BUS_METER_ID, busLineBlockedUntil, "KEY_REJECTED");
             } else {
                 busLines.put(routeId, new CachedLine(now + BUS_LINE_RETRY_MS, List.of()));
             }

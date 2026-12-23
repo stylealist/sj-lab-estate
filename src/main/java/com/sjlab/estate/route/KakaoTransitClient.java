@@ -12,6 +12,7 @@ import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import com.sjlab.estate.integration.IntegrationMeter;
 import org.springframework.boot.web.client.RestTemplateBuilder;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
@@ -49,18 +50,26 @@ public class KakaoTransitClient {
     private final RestTemplate restTemplate;
     private final String restApiKey;
     private final String url;
+    private final IntegrationMeter meter;
+
+    /** 관리자 페이지 "외부 연동" 탭의 이름(2026-12-23). */
+    static final String METER_ID = "kakao-transit";
     private volatile boolean firstLogged = false;
 
     public KakaoTransitClient(
             RestTemplateBuilder builder,
             @Value("${estate.transit.kakao-rest-api-key:}") String restApiKey,
-            @Value("${estate.transit.kakao-url:https://dapi.kakao.com/v2/routing/publictraffic}") String url) {
+            @Value("${estate.transit.kakao-url:https://dapi.kakao.com/v2/routing/publictraffic}") String url,
+            IntegrationMeter meter) {
         this.restTemplate = builder
                 .setConnectTimeout(Duration.ofSeconds(3))
                 .setReadTimeout(Duration.ofSeconds(8))
                 .build();
         this.restApiKey = restApiKey == null ? "" : restApiKey.trim();
         this.url = url;
+        this.meter = meter;
+        meter.register(METER_ID, "카카오 대중교통", "카카오맵",
+                "대중교통 길찾기(전국), 기차 · 고속버스 역까지 길", this::isConfigured, RouteService.KAKAO_TRANSIT_DAILY);
     }
 
     public boolean isConfigured() {
@@ -73,6 +82,10 @@ public class KakaoTransitClient {
      * 탄 구간마다 {@code shape}(실제 길) · {@code shape_source = "kakao"} 가 붙어 있다.
      */
     public List<Map<String, Object>> route(double fromLon, double fromLat, double toLon, double toLat, int limit) {
+        return meter.track(METER_ID, () -> routeOnce(fromLon, fromLat, toLon, toLat, limit));
+    }
+
+    private List<Map<String, Object>> routeOnce(double fromLon, double fromLat, double toLon, double toLat, int limit) {
         String full = url + (url.contains("?") ? "&" : "?")
                 + "start_x=" + coord(fromLon) + "&start_y=" + coord(fromLat)
                 + "&end_x=" + coord(toLon) + "&end_y=" + coord(toLat);

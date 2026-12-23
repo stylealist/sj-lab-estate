@@ -1075,3 +1075,14 @@ POST https://kauth.kakao.com/oauth/token
   좌표가 채워지면(scheduler 의 지오코딩 배치 + 행안부 키) 코드 변경 없이 핀이 떠오릅니다.
   절차는 `sj-lab/docs/estate-geocode-workflow.md`.
 - 오피스텔·빌라는 수집·표부터 필요합니다.
+
+## 외부 연동 호출 기록(`integration/IntegrationMeter`, 2026-12-23)
+
+관리자 페이지 "외부 연동" 탭이 이 서버가 바깥 서비스를 부른 결과를 모아 본다. 키는 이 서버의 Secret 에만 있어 관리자 서버가 직접 시험할 수 없으므로, **실제로 부른 결과를 메모리에 센다**(서버를 다시 띄우면 0 부터).
+
+- **같은 두 클래스(`IntegrationMeter` · `IntegrationController`)가 sj-lab-estate · sj-lab-authserver · mapservice-rest 에 복사돼 있다**(패키지만 다르다). 한쪽을 고치면 셋을 함께 고치고, 응답 판(`format:1`)이나 칸을 바꾸면 sj-lab-admin 의 `IntegrationStatusService` 도 함께 고칠 것.
+- 주소는 `GET <context>/internal/integrations`. **관리자 서버만 Eureka 로 직접 부른다.** 게이트웨이가 `/*/internal/**` 를 404 로 막고, 게이트웨이를 거친 요청(`X-Sj-Lab-Gateway` 헤더)은 이 컨트롤러도 404 로 답한다. `X-Forwarded-*` 로 가리지 말 것 — `forward-headers-strategy: framework` 가 컨트롤러에 닿기 전에 지운다(2026-12-23 실측).
+- **새로 바깥을 부르는 곳을 만들면 기록기에 등록한다**: `meter.register(id, 이름, 공급처, 쓰는 곳, 키 있음 판단, 우리 쪽 하루 한도)` 후 `meter.track(id, () -> ...)` 로 감싸거나 `ok` · `record` · `failStatus` · `failException` 을 직접 부른다. 스스로 잠시 멈추는 곳은 `meter.block(id, 언제까지, 까닭)`.
+- **실패로 세는 것은 키 · 설정 · 한도 · 상대 서버 오류(5xx) · 시간 초과 · 연결 실패뿐이다.** 결과 없음 · 틀린 비밀번호 · 400 은 상대가 정상으로 답한 것이라 성공으로 센다(키가 살아 있다는 뜻). 우리 쪽 한도 · 지역 밖 · 너무 가까움처럼 부르지 않은 것은 세지 않는다.
+- 키 · 주소 · 응답 본문 · 사람 정보는 담지 않는다.
+- 이 서버에 등록된 연동: `kakao-talk`(카카오톡 나에게 보내기) · `tmap` · `seoul-transit` · `seoul-bus-route` · `kakao-transit` · `tago` · `osm-bike`. 한도가 있는 곳은 `RouteService` 의 하루 상한 상수를 그대로 넘긴다. TAGO 는 HTTP 200 으로 오는 키 · 한도 오류를 `TagoTimetableClient.gateCode` 가 가려 센다(22 = 한도, 30/31/32/20/12 = 키).

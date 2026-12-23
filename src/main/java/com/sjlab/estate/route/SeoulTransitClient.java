@@ -14,6 +14,7 @@ import javax.xml.parsers.DocumentBuilderFactory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import com.sjlab.estate.integration.IntegrationMeter;
 import org.springframework.boot.web.client.RestTemplateBuilder;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpStatusCodeException;
@@ -55,12 +56,18 @@ public class SeoulTransitClient {
     private final String busRouteUrl;
     private final String url;
     private volatile boolean firstLogged = false;
+    private final IntegrationMeter meter;
+
+    /** 관리자 페이지 "외부 연동" 탭의 이름(2026-12-23). 같은 키지만 활용신청이 따로라 둘로 센다. */
+    static final String METER_ID = "seoul-transit";
+    static final String BUS_METER_ID = "seoul-bus-route";
 
     public SeoulTransitClient(
             RestTemplateBuilder builder,
             @Value("${estate.transit.service-key:}") String serviceKey,
             @Value("${estate.transit.url}") String url,
-            @Value("${estate.transit.bus-route-url:http://ws.bus.go.kr/api/rest/busRouteInfo/getRoutePath}") String busRouteUrl) {
+            @Value("${estate.transit.bus-route-url:http://ws.bus.go.kr/api/rest/busRouteInfo/getRoutePath}") String busRouteUrl,
+            IntegrationMeter meter) {
         this.busRouteUrl = busRouteUrl;
         this.restTemplate = builder
                 .setConnectTimeout(Duration.ofSeconds(3))
@@ -68,6 +75,11 @@ public class SeoulTransitClient {
                 .build();
         this.serviceKey = serviceKey == null ? "" : serviceKey.trim();
         this.url = url;
+        this.meter = meter;
+        meter.register(METER_ID, "서울시 환승경로", "공공데이터포털",
+                "대중교통 길찾기 대비 동작(수도권)", this::isConfigured, RouteService.TRANSIT_DAILY_TOTAL);
+        meter.register(BUS_METER_ID, "서울시 버스 노선 길", "공공데이터포털",
+                "대중교통 버스 구간의 실제 모양", this::isConfigured, RouteService.BUS_LINE_DAILY);
     }
 
     public boolean isConfigured() {
@@ -84,7 +96,7 @@ public class SeoulTransitClient {
     public record Path(int timeMin, int distanceM, List<Ride> rides) {}
 
     /** 실패 — {@code code} 는 화면이 이유를 고르는 데 쓴다. */
-    public static class TransitException extends RuntimeException {
+    public static class TransitException extends RuntimeException implements IntegrationMeter.Coded {
         private final String code;
 
         public TransitException(String code, String message) {
@@ -92,6 +104,7 @@ public class SeoulTransitClient {
             this.code = code;
         }
 
+        @Override
         public String code() {
             return code;
         }
@@ -101,6 +114,10 @@ public class SeoulTransitClient {
      * 출발 → 도착 대중교통 경로들. 결과가 없으면 빈 목록이다(오류가 아니다).
      */
     public List<Path> route(double fromLon, double fromLat, double toLon, double toLat) {
+        return meter.track(METER_ID, () -> routeOnce(fromLon, fromLat, toLon, toLat));
+    }
+
+    private List<Path> routeOnce(double fromLon, double fromLat, double toLon, double toLat) {
         // 포털 키는 "인코딩된 값" 과 "디코딩된 값" 두 가지로 준다 — % 가 있으면 이미 인코딩된 것이다.
         // 두 번 인코딩하면 키가 틀린 것으로 거절된다(docs/backfill-workflow.md 의 함정).
         String key = serviceKey.contains("%") ? serviceKey : UriUtils.encode(serviceKey, StandardCharsets.UTF_8);
@@ -143,6 +160,10 @@ public class SeoulTransitClient {
      * 노선 하나의 전체 길(갔다 오는 길까지)을 차례대로 돌려준다. 없으면 빈 목록이다.
      */
     public List<double[]> busRoutePath(String routeId) {
+        return meter.track(BUS_METER_ID, () -> busRoutePathOnce(routeId));
+    }
+
+    private List<double[]> busRoutePathOnce(String routeId) {
         String key = serviceKey.contains("%") ? serviceKey : UriUtils.encode(serviceKey, StandardCharsets.UTF_8);
         String full = busRouteUrl + (busRouteUrl.contains("?") ? "&" : "?")
                 + "serviceKey=" + key

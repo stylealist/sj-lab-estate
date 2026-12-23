@@ -39,4 +39,17 @@ class TagoTimetableParseTest {
         assertTrue(TagoTimetableClient.parse("train", "{\"response\":{\"body\":{\"items\":\"\",\"totalCount\":0}}}").isEmpty());
         assertTrue(TagoTimetableClient.parse("train", "<html>").isEmpty());
     }
+
+    /** 공공데이터포털 문지기 오류는 200 으로도 온다 — 관리자 페이지 "외부 연동" 기록용(2026-12-23). */
+    @Test
+    void gateCodeFindsKeyAndQuotaErrors() {
+        assertEquals("KEY_REJECTED", TagoTimetableClient.gateCode(
+                "<OpenAPI_ServiceResponse><cmmMsgHeader><errMsg>SERVICE ERROR</errMsg>"
+                        + "<returnReasonCode>30</returnReasonCode></cmmMsgHeader></OpenAPI_ServiceResponse>"));
+        assertEquals("QUOTA_EXCEEDED", TagoTimetableClient.gateCode("<returnReasonCode>22</returnReasonCode>"));
+        assertNull(TagoTimetableClient.gateCode("{\"response\":{\"header\":{\"resultCode\":\"00\"}}}"));
+        assertNull(TagoTimetableClient.gateCode("{\"response\":{\"header\":{\"resultCode\":\"03\"}}}")); // 결과 없음
+        assertEquals("KEY_REJECTED", TagoTimetableClient.gateCode("{\"response\":{\"header\":{\"resultCode\":\"30\"}}}"));
+        assertNull(TagoTimetableClient.gateCode(null));
+    }
 }

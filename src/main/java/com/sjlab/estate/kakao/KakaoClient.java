@@ -1,5 +1,6 @@
 package com.sjlab.estate.kakao;
 
+import com.sjlab.estate.integration.IntegrationMeter;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -52,16 +53,24 @@ public class KakaoClient {
     private final String restApiKey;
     private final String clientSecret;
     private final String prompt;
+    private final IntegrationMeter meter;
+
+    /** 관리자 페이지 "외부 연동" 탭의 이름(2026-12-23). */
+    public static final String METER_ID = "kakao-talk";
 
     public KakaoClient(
             @Qualifier("directRestTemplate") RestTemplate restTemplate,
             @Value("${estate.kakao.rest-api-key:}") String restApiKey,
             @Value("${estate.kakao.client-secret:}") String clientSecret,
-            @Value("${estate.kakao.prompt:login}") String prompt) {
+            @Value("${estate.kakao.prompt:login}") String prompt,
+            IntegrationMeter meter) {
         this.restTemplate = restTemplate;
         this.restApiKey = restApiKey == null ? "" : restApiKey.trim();
         this.clientSecret = clientSecret == null ? "" : clientSecret.trim();
         this.prompt = prompt == null ? "" : prompt.trim();
+        this.meter = meter;
+        meter.register(METER_ID, "카카오톡 나에게 보내기", "카카오",
+                "목표가 · 새 거래 · 임장 날 알림, 연결 · 토큰 갱신", this::isConfigured, null);
     }
 
     public boolean isConfigured() {
@@ -155,18 +164,34 @@ public class KakaoClient {
         if (StringUtils.hasText(bearer)) {
             headers.setBearerAuth(bearer);
         }
+        long t0 = IntegrationMeter.start();
         try {
             @SuppressWarnings("unchecked")
             Map<String, Object> body = restTemplate
                     .exchange(url, HttpMethod.POST, new HttpEntity<>(form, headers), Map.class)
                     .getBody();
+            meter.ok(METER_ID, t0);
             return body == null ? new LinkedHashMap<>() : body;
         } catch (HttpStatusCodeException e) {
             // **본문을 그대로 남기지 않는다** — 토큰이 섞여 들어올 수 있다. 카카오의 오류 코드만 읽는다.
-            throw new KakaoException(what + " 실패", e.getStatusCode().value(), kakaoCodeOf(e), e);
+            KakaoException error = new KakaoException(what + " 실패", e.getStatusCode().value(), kakaoCodeOf(e), e);
+            meter.record(METER_ID, t0, meterCode(error), error.getStatus());
+            throw error;
         } catch (RestClientException e) {
+            meter.failException(METER_ID, t0, e);
             throw new KakaoException(what + " 실패(" + e.getClass().getSimpleName() + ")", 0, null, e);
         }
+    }
+
+    /**
+     * 기록용 이유. 앱 설정(KOE006 · KOE010)이 틀리면 키 문제로, 사용자 토큰이 죽었거나 동의가 풀린 것은
+     * 카카오가 정상으로 답한 것이라 성공으로 센다(키는 살아 있다).
+     */
+    static String meterCode(KakaoException error) {
+        String code = error.getKakaoCode();
+        if ("KOE010".equals(code) || "KOE006".equals(code)) return "CONFIG_ERROR";
+        if (error.needsRelink() || error.getStatus() == 400) return null;
+        return IntegrationMeter.codeOfStatus(error.getStatus());
     }
 
     /**

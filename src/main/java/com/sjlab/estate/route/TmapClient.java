@@ -10,6 +10,7 @@ import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import com.sjlab.estate.integration.IntegrationMeter;
 import org.springframework.boot.web.client.RestTemplateBuilder;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
@@ -50,6 +51,10 @@ public class TmapClient {
     private final String carUrl;
     private final String poiUrl;
     private final String reverseUrl;
+    private final IntegrationMeter meter;
+
+    /** 관리자 페이지 "외부 연동" 탭의 이름(2026-12-23). */
+    static final String METER_ID = "tmap";
 
     public TmapClient(
             RestTemplateBuilder builder,
@@ -57,7 +62,8 @@ public class TmapClient {
             @Value("${estate.tmap.walk-url}") String walkUrl,
             @Value("${estate.tmap.car-url}") String carUrl,
             @Value("${estate.tmap.poi-url}") String poiUrl,
-            @Value("${estate.tmap.reverse-url}") String reverseUrl) {
+            @Value("${estate.tmap.reverse-url}") String reverseUrl,
+            IntegrationMeter meter) {
         /*
           시간 제한을 따로 둔다. 로그인 확인용(읽기 3초)보다 길게 — 길찾기는 몇 곳을 차례로
           부르므로 한 번이 조금 느려도 기다리는 편이 낫다. 다만 무한정 기다리지는 않는다.
@@ -71,6 +77,9 @@ public class TmapClient {
         this.carUrl = carUrl;
         this.poiUrl = poiUrl;
         this.reverseUrl = reverseUrl;
+        this.meter = meter;
+        meter.register(METER_ID, "TMAP 길찾기", "SK open API",
+                "걷기 · 차 길, 장소 찾기, 지도에서 고른 곳 이름", this::isConfigured, null);
     }
 
     /**
@@ -80,6 +89,10 @@ public class TmapClient {
      * 강남역), 없으면 도로명 주소, 그것도 없으면 법정동 번지다. 못 찾으면 null.
      */
     public Map<String, Object> reverseGeocode(double lon, double lat) {
+        return meter.track(METER_ID, () -> reverseGeocodeOnce(lon, lat));
+    }
+
+    private Map<String, Object> reverseGeocodeOnce(double lon, double lat) {
         String url = reverseUrl + (reverseUrl.contains("?") ? "&" : "?")
                 + "coordType=WGS84GEO&addressType=A10&lon=" + lon + "&lat=" + lat;
         HttpHeaders headers = new HttpHeaders();
@@ -149,7 +162,7 @@ public class TmapClient {
     static final int GUIDE_MAX = 60;
 
     /** TMAP 을 부르다 실패했다. {@code code} 는 화면이 이유를 가르는 데 쓴다. */
-    public static class TmapException extends RuntimeException {
+    public static class TmapException extends RuntimeException implements IntegrationMeter.Coded {
         private final String code;
 
         public TmapException(String code, String message) {
@@ -157,6 +170,7 @@ public class TmapClient {
             this.code = code;
         }
 
+        @Override
         public String code() {
             return code;
         }
@@ -168,6 +182,10 @@ public class TmapClient {
      * @param mode {@code walk} 또는 {@code car}
      */
     public Leg route(String mode, double fromLon, double fromLat, double toLon, double toLat) {
+        return meter.track(METER_ID, () -> routeOnce(mode, fromLon, fromLat, toLon, toLat));
+    }
+
+    private Leg routeOnce(String mode, double fromLon, double fromLat, double toLon, double toLat) {
         boolean walk = "walk".equals(mode);
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("startX", String.valueOf(fromLon));
@@ -228,6 +246,10 @@ public class TmapClient {
      * @param centerLon 이 근처를 먼저 보여 달라는 기준점(단지 좌표). 없으면 null
      */
     public List<Map<String, Object>> searchPlaces(String query, Double centerLon, Double centerLat, int count) {
+        return meter.track(METER_ID, () -> searchPlacesOnce(query, centerLon, centerLat, count));
+    }
+
+    private List<Map<String, Object>> searchPlacesOnce(String query, Double centerLon, Double centerLat, int count) {
         StringBuilder url = new StringBuilder(poiUrl)
                 .append(poiUrl.contains("?") ? "&" : "?")
                 .append("count=").append(count)
