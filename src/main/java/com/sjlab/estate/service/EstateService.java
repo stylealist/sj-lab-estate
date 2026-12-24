@@ -466,23 +466,54 @@ public class EstateService {
         worker.start();
     }
 
+    /**
+     * 첫 화면 부근 핀을 기동 직후 한 번 돌린다(DB 가 그 지역 거래를 읽어 두게).
+     *
+     * <p><b>오피스텔 · 빌라도 함께 한다</b>(2026-12-24 사용자 지적: "아파트, 오피스텔, 빌라 다가구 탭이
+     * 최초에 나올 때 10초 이상"). 아파트만 예열해 두어 다른 종류를 처음 고른 사람이 그 값을 혼자
+     * 치렀다 — 실측 오피스텔 핀 4.5초 · 빌라 핀 12.1초 · 오피스텔 지역 목록 1.6초 · 단지 목록 2.0초.
+     * 아파트 핀을 먼저 끝낸 뒤 <b>같은 스레드에서 차례로</b> 돈다(한꺼번에 몰면 DB 를 오래 붙잡는다).
+     */
     @EventListener(ApplicationReadyEvent.class)
     public void warmUpFirstScreenPins() {
         Thread worker = new Thread(() -> {
-            try {
-                int[] period = defaultPeriod("apt");
-                long started = System.currentTimeMillis();
-                getMapComplexPins("apt", DEFAULT_PIN_WARM_BBOX[0], DEFAULT_PIN_WARM_BBOX[1],
-                        DEFAULT_PIN_WARM_BBOX[2], DEFAULT_PIN_WARM_BBOX[3],
-                        period == null ? null : period[0], period == null ? null : period[1],
-                        DEFAULT_PIN_LIMIT, java.util.List.of(), false);
-                log.info("기본 지역 핀 예열 완료: ({}ms)", System.currentTimeMillis() - started);
-            } catch (Exception e) {
-                log.info("기본 지역 핀 예열 건너뜀: {}", e.getClass().getSimpleName());
+            warmUpPins("apt");
+            for (String type : List.of("offi", "villa")) {
+                warmUpOtherType(type);
             }
         }, "estate-pin-warmup");
         worker.setDaemon(true);
         worker.start();
+    }
+
+    private void warmUpPins(String type) {
+        try {
+            int[] period = defaultPeriod(type);
+            long started = System.currentTimeMillis();
+            getMapComplexPins(type, DEFAULT_PIN_WARM_BBOX[0], DEFAULT_PIN_WARM_BBOX[1],
+                    DEFAULT_PIN_WARM_BBOX[2], DEFAULT_PIN_WARM_BBOX[3],
+                    period == null ? null : period[0], period == null ? null : period[1],
+                    DEFAULT_PIN_LIMIT, java.util.List.of(), false);
+            log.info("기본 지역 핀 예열 완료({}): ({}ms)", type, System.currentTimeMillis() - started);
+        } catch (Exception e) {
+            log.info("기본 지역 핀 예열 건너뜀({}): {}", type, e.getClass().getSimpleName());
+        }
+    }
+
+    /** 오피스텔 · 빌라를 처음 고를 때 화면이 부르는 것(적재 현황 · 지역 · 기본 지역 패널 · 핀)을 미리 채운다. */
+    private void warmUpOtherType(String type) {
+        long started = System.currentTimeMillis();
+        try {
+            getMeta(type);
+            getRegions(type);
+            getEmdList(type, DEFAULT_SGG_CD);
+            getComplexes(type, DEFAULT_SGG_CD, null, null, DEFAULT_COMPLEX_LIMIT);
+            log.info("첫 화면 예열 완료({}): 적재 현황 · 지역 · 패널 ({}ms)", type,
+                    System.currentTimeMillis() - started);
+        } catch (Exception e) {
+            log.info("첫 화면 예열 건너뜀({}): {}", type, e.getClass().getSimpleName());
+        }
+        warmUpPins(type);
     }
 
     @EventListener(ApplicationReadyEvent.class)
@@ -616,6 +647,18 @@ public class EstateService {
     private static final double[] DEFAULT_PIN_WARM_BBOX = {14128000, 4503000, 14158000, 4519000};
     /** 화면이 핀을 부를 때 쓰는 상한(`EstateMap.js` 의 PIN_LIMIT)과 같게 둔다. */
     private static final int DEFAULT_PIN_LIMIT = 300;
+
+    /**
+     * 빌라 핀의 단독·다가구 조회를 연립 조회와 함께 돌리는 일꾼(2026-12-24). 공용 풀(ForkJoin)에
+     * 맡기지 않는다 — DB 를 기다리는 일이 공용 풀을 막으면 다른 병렬 작업까지 멈춘다. 4개면 동시에
+     * 빌라 화면을 여는 사람 넷까지 함께 돈다(그 이상은 줄을 선다). 연결 풀 16 안이다.
+     */
+    private final java.util.concurrent.ExecutorService villaPinExecutor =
+            java.util.concurrent.Executors.newFixedThreadPool(4, runnable -> {
+                Thread thread = new Thread(runnable, "estate-villa-pin");
+                thread.setDaemon(true);
+                return thread;
+            });
 
     private static final long SGG_LIST_TTL_MS = 6L * 60 * 60 * 1000;
 
@@ -1316,6 +1359,22 @@ public class EstateService {
         long total = rhProg[0] + shProg[0];
         long geocoded = rhProg[1] + shProg[1];
 
+        /*
+          단독·다가구(sh) 조회를 먼저 띄워 놓고 연립(rh)을 이 스레드에서 돈다(2026-12-24).
+          종전에는 둘을 차례로 돌아 기다리는 시간이 합이 됐다(실측 마포 근처 rh 4.2초 + sh 2.3초).
+          둘은 서로 다른 표를 읽어 함께 돌아도 부딪히지 않고, 연결 풀(16)에 여유가 있다.
+        */
+        java.util.concurrent.CompletableFuture<String> shFuture = null;
+        if (shProg[1] > 0 && (!onlyKeys || !shKeys.isEmpty())) {
+            int shLimit = onlyKeys ? Math.max(capped, shKeys.size()) : Math.min(capped, 80);
+            shFuture = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                Map<String, Object> shRow = mapper().selectComplexPins("sh", minX, minY, maxX, maxY, fromYm, toYm,
+                        shLimit, shKeys, onlyKeys);
+                String f = shRow == null ? null : (String) shRow.get("features");
+                return f == null || f.isBlank() ? "[]" : f;
+            }, villaPinExecutor);
+        }
+
         String rhFeatures = "[]";
         boolean truncated = false;
         if (rhProg[1] > 0 && (!onlyKeys || !rhKeys.isEmpty())) {
@@ -1329,13 +1388,15 @@ public class EstateService {
         }
 
         String shFeatures = "[]";
-        if (shProg[1] > 0 && (!onlyKeys || !shKeys.isEmpty())) {
-            int shLimit = onlyKeys ? Math.max(capped, shKeys.size()) : Math.min(capped, 80);
-            Map<String, Object> shRow = mapper().selectComplexPins("sh", minX, minY, maxX, maxY, fromYm, toYm,
-                    shLimit, shKeys, onlyKeys);
-            String f = shRow == null ? null : (String) shRow.get("features");
-            if (f != null && !f.isBlank()) {
-                shFeatures = f;
+        if (shFuture != null) {
+            try {
+                shFeatures = shFuture.join();
+            } catch (java.util.concurrent.CompletionException e) {
+                // 종전과 같은 오류가 그대로 위로 가게 한다(감싼 껍데기를 벗긴다)
+                if (e.getCause() instanceof RuntimeException runtime) {
+                    throw runtime;
+                }
+                throw e;
             }
         }
 

@@ -34,6 +34,9 @@
 
     <sql id="tradeTable"><choose><when test="type == 'offi'">estate.offi_trade</when><when test="type == 'rh'">estate.rh_trade</when><when test="type == 'sh'">estate.sh_trade</when><otherwise>estate.apt_trade</otherwise></choose></sql>
 
+    <!-- 핀 조회에서 거래 표의 단지 이름 칸(별칭 x). 오피스텔은 offi_nm, 연립은 mhouse_nm 이다. -->
+    <sql id="pinNameColumn"><choose><when test="type == 'offi'">x.offi_nm</when><otherwise>x.mhouse_nm</otherwise></choose></sql>
+
     <sql id="rentTable"><choose><when test="type == 'offi'">estate.offi_rent</when><when test="type == 'rh'">estate.rh_rent</when><when test="type == 'sh'">estate.sh_rent</when><otherwise>estate.apt_rent</otherwise></choose></sql>
 
     <sql id="tradeMonthlyView"><choose><when test="type == 'offi'">estate.v_offi_trade_monthly</when><when test="type == 'rh'">estate.v_rh_trade_monthly</when><when test="type == 'sh'">estate.v_sh_trade_monthly</when><otherwise>estate.v_apt_trade_monthly</otherwise></choose></sql>
@@ -1536,6 +1539,20 @@
                 </otherwise>
             </choose>
         ),
+        <if test="type == 'sh'">
+        <!-- 단독·다가구는 화면에 걸린 시군구의 거래를 한 번만 읽어 읍면동 이름으로 맞춘다(2026-12-24).
+             종전 조건 `이름 = 읍면동 or split_part(이름, ' ', 1) = 읍면동` 은 인덱스로 이름을 좁히지 못해
+             읍면동마다 시군구 전체를 다시 훑었다(전월세 1.67초, 처음 가 보는 지역은 6초). 두 조건은
+             split_part 하나와 같다(띄어쓰기 없는 이름은 split_part 해도 그대로다). materialized 로 두어야
+             플래너가 읍면동마다 다시 돌지 않는다 — offset 0 으로는 그대로 다시 돌았다. -->
+        shTradeRows as materialized (
+            select x.sgg_cd, split_part(x.umd_nm, ' ', 1) as emd_nm, x.total_floor_ar, x.deal_amount
+            from estate.sh_trade x
+            where x.sgg_cd in (select distinct sgg_cd from picked)
+              and x.deal_amount is not null
+            <include refid="ymFilter"><property name="alias" value="x."/></include>
+        ),
+        </if>
         byPyeong as (
             <choose>
                 <when test="type == 'sh'">
@@ -1547,11 +1564,9 @@
                            min(t.total_floor_ar)                                           as area_min,
                            max(t.total_floor_ar)                                           as area_max
                     from picked p
-                    join estate.sh_trade t
+                    join shTradeRows t
                       on t.sgg_cd = p.sgg_cd
-                     and (p.umd_nm = t.umd_nm or p.umd_nm = split_part(t.umd_nm, ' ', 1))
-                    where t.deal_amount is not null
-                    <include refid="ymFilter"><property name="alias" value="t."/></include>
+                     and t.emd_nm = p.umd_nm
                     group by p.apt_seq, 2
                 </when>
                 <otherwise>
@@ -1564,19 +1579,27 @@
                            max(t.exclu_use_ar)                             as area_max
                     from picked p
                     <choose>
-                        <when test="type == 'offi'">
-                            join estate.offi_trade t
-                              on t.sgg_cd = p.sgg_cd
-                             and t.umd_nm = p.umd_nm
-                             and t.jibun is not distinct from p.jibun
-                             and t.offi_nm = p.apt_nm
-                        </when>
-                        <when test="type == 'rh'">
-                            join estate.rh_trade t
-                              on t.sgg_cd = p.sgg_cd
-                             and t.umd_nm = p.umd_nm
-                             and t.jibun is not distinct from p.jibun
-                             and t.mhouse_nm = p.apt_nm
+                        <when test="type == 'offi' or type == 'rh'">
+                            <!-- 지번 비교를 두 갈래로 나눈다(2026-12-24). `jibun is not distinct from` 은
+                                 인덱스의 등호 조건이 되지 못해 (시군구, 읍면동) 범위를 통째로 걸러냈다 —
+                                 오피스텔 핀 673ms → 19ms, 연립 352ms → 30ms(결과 같음). 지번이 빈 단지
+                                 (오피스텔 28곳 · 연립 2곳)는 두 번째 갈래가 받는다. -->
+                            join lateral (
+                                select x.exclu_use_ar, x.deal_amount
+                                from <include refid="tradeTable"/> x
+                                where x.sgg_cd = p.sgg_cd and x.umd_nm = p.umd_nm and x.jibun = p.jibun
+                                  and <include refid="pinNameColumn"/> = p.apt_nm
+                                  and x.deal_amount is not null
+                                <include refid="ymFilter"><property name="alias" value="x."/></include>
+                                union all
+                                select x.exclu_use_ar, x.deal_amount
+                                from <include refid="tradeTable"/> x
+                                where p.jibun is null
+                                  and x.sgg_cd = p.sgg_cd and x.umd_nm = p.umd_nm and x.jibun is null
+                                  and <include refid="pinNameColumn"/> = p.apt_nm
+                                  and x.deal_amount is not null
+                                <include refid="ymFilter"><property name="alias" value="x."/></include>
+                            ) t on true
                         </when>
                         <otherwise>
                             join estate.apt_trade t
@@ -1584,10 +1607,10 @@
                              and t.umd_nm = p.umd_nm
                              and t.jibun  = p.jibun
                              and t.apt_nm = p.apt_nm
+                            where t.deal_amount is not null
+                            <include refid="ymFilter"><property name="alias" value="t."/></include>
                         </otherwise>
                     </choose>
-                    where t.deal_amount is not null
-                    <include refid="ymFilter"><property name="alias" value="t."/></include>
                     group by p.apt_seq, 2
                 </otherwise>
             </choose>
@@ -1620,6 +1643,16 @@
               and not exists (select 1 from summed s where s.apt_seq = p.apt_seq)
             </if>
         ),
+        <if test="type == 'sh'">
+        <!-- 매매 쪽 shTradeRows 와 같은 까닭 -->
+        shRentRows as materialized (
+            select x.sgg_cd, split_part(x.umd_nm, ' ', 1) as emd_nm, x.total_floor_ar, x.deposit, x.monthly_rent
+            from estate.sh_rent x
+            where x.sgg_cd in (select distinct sgg_cd from rentPicked)
+              and x.deposit is not null
+            <include refid="ymFilter"><property name="alias" value="x."/></include>
+        ),
+        </if>
         rentByPyeong as (
             <choose>
                 <when test="type == 'sh'">
@@ -1633,11 +1666,9 @@
                            min(r.total_floor_ar)                                           as area_min,
                            max(r.total_floor_ar)                                           as area_max
                     from rentPicked p
-                    join estate.sh_rent r
+                    join shRentRows r
                       on r.sgg_cd = p.sgg_cd
-                     and (p.umd_nm = r.umd_nm or p.umd_nm = split_part(r.umd_nm, ' ', 1))
-                    where r.deposit is not null
-                    <include refid="ymFilter"><property name="alias" value="r."/></include>
+                     and r.emd_nm = p.umd_nm
                     group by p.apt_seq, 2
                 </when>
                 <otherwise>
@@ -1652,19 +1683,24 @@
                            max(r.exclu_use_ar)                                            as area_max
                     from rentPicked p
                     <choose>
-                        <when test="type == 'offi'">
-                            join estate.offi_rent r
-                              on r.sgg_cd = p.sgg_cd
-                             and r.umd_nm = p.umd_nm
-                             and r.jibun is not distinct from p.jibun
-                             and r.offi_nm = p.apt_nm
-                        </when>
-                        <when test="type == 'rh'">
-                            join estate.rh_rent r
-                              on r.sgg_cd = p.sgg_cd
-                             and r.umd_nm = p.umd_nm
-                             and r.jibun is not distinct from p.jibun
-                             and r.mhouse_nm = p.apt_nm
+                        <when test="type == 'offi' or type == 'rh'">
+                            <!-- 매매 쪽과 같은 까닭으로 지번 비교를 두 갈래로 나눈다(2026-12-24). -->
+                            join lateral (
+                                select x.exclu_use_ar, x.deposit, x.monthly_rent
+                                from <include refid="rentTable"/> x
+                                where x.sgg_cd = p.sgg_cd and x.umd_nm = p.umd_nm and x.jibun = p.jibun
+                                  and <include refid="pinNameColumn"/> = p.apt_nm
+                                  and x.deposit is not null
+                                <include refid="ymFilter"><property name="alias" value="x."/></include>
+                                union all
+                                select x.exclu_use_ar, x.deposit, x.monthly_rent
+                                from <include refid="rentTable"/> x
+                                where p.jibun is null
+                                  and x.sgg_cd = p.sgg_cd and x.umd_nm = p.umd_nm and x.jibun is null
+                                  and <include refid="pinNameColumn"/> = p.apt_nm
+                                  and x.deposit is not null
+                                <include refid="ymFilter"><property name="alias" value="x."/></include>
+                            ) r on true
                         </when>
                         <otherwise>
                             join estate.apt_rent r
@@ -1672,10 +1708,10 @@
                              and r.umd_nm = p.umd_nm
                              and r.jibun  = p.jibun
                              and r.apt_nm = p.apt_nm
+                            where r.deposit is not null
+                            <include refid="ymFilter"><property name="alias" value="r."/></include>
                         </otherwise>
                     </choose>
-                    where r.deposit is not null
-                    <include refid="ymFilter"><property name="alias" value="r."/></include>
                     group by p.apt_seq, 2
                 </otherwise>
             </choose>
@@ -1914,11 +1950,14 @@
                     select count(*)                              as deal_count,
                            max(t.deal_year * 100 + t.deal_month) as last_ym,
                            round(avg(t.deal_amount))             as avg_amount
-                    from estate.offi_trade t
-                    where t.sgg_cd = c.sgg_cd
-                      and t.umd_nm = c.umd_nm
-                      and t.jibun is not distinct from c.jibun
-                      and t.offi_nm = c.offi_nm
+                    from (
+                        <!-- 지번 비교를 두 갈래로 나눈다(2026-12-24, 핀 조회와 같은 까닭 — 인덱스 등호 조건) -->
+                        select deal_year, deal_month, deal_amount from estate.offi_trade
+                        where sgg_cd = c.sgg_cd and umd_nm = c.umd_nm and jibun = c.jibun and offi_nm = c.offi_nm
+                        union all
+                        select deal_year, deal_month, deal_amount from estate.offi_trade
+                        where c.jibun is null and sgg_cd = c.sgg_cd and umd_nm = c.umd_nm and jibun is null and offi_nm = c.offi_nm
+                    ) t
                 ) s on true
                 order by coalesce(s.deal_count, c.trade_count) desc
             </when>
@@ -1951,11 +1990,14 @@
                     select count(*)                              as deal_count,
                            max(t.deal_year * 100 + t.deal_month) as last_ym,
                            round(avg(t.deal_amount))             as avg_amount
-                    from estate.rh_trade t
-                    where t.sgg_cd = c.sgg_cd
-                      and t.umd_nm = c.umd_nm
-                      and t.jibun is not distinct from c.jibun
-                      and t.mhouse_nm = c.mhouse_nm
+                    from (
+                        <!-- 지번 비교를 두 갈래로 나눈다(2026-12-24, 핀 조회와 같은 까닭 — 인덱스 등호 조건) -->
+                        select deal_year, deal_month, deal_amount from estate.rh_trade
+                        where sgg_cd = c.sgg_cd and umd_nm = c.umd_nm and jibun = c.jibun and mhouse_nm = c.mhouse_nm
+                        union all
+                        select deal_year, deal_month, deal_amount from estate.rh_trade
+                        where c.jibun is null and sgg_cd = c.sgg_cd and umd_nm = c.umd_nm and jibun is null and mhouse_nm = c.mhouse_nm
+                    ) t
                 ) s on true
                 order by coalesce(s.deal_count, c.trade_count) desc
             </when>
