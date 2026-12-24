@@ -14,6 +14,7 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.core.env.Environment;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 /**
@@ -516,6 +517,40 @@ public class EstateService {
         warmUpPins(type);
     }
 
+    /**
+     * 5분마다 세 종류의 첫 화면을 데워 둔다(2026-12-24 사용자 지적: "아파트, 오피스텔, 빌라다가구로 탭 최초
+     * 변경시에 너무 느린거같아"). 기동 직후 예열만 있어서 몇 시간이 지나면 캐시 기한이 끝나고 DB 도 식어,
+     * 처음 탭을 바꾼 사람이 오피스텔 핀 2.3초 · 빌라 핀 9초를 기다렸다(실측).
+     *
+     * <p>여기서 부르는 것은 모두 <b>캐시를 거친다</b> — 기한이 남았으면 아무것도 읽지 않고, 지났으면 가진 값을
+     * 두고 뒤에서 한 번 다시 읽는다(refreshLater). 그래서 평소에는 10분에 한 번쯤 DB 를 건드릴 뿐이다.
+     */
+    @Scheduled(initialDelayString = "PT5M", fixedDelayString = "PT5M")
+    public void keepFirstScreenWarm() {
+        if (mapperProvider.getIfAvailable() == null) {
+            return;
+        }
+        for (String type : List.of("apt", "offi", "villa")) {
+            try {
+                getMeta(type);
+                getRegions(type);
+                getEmdList(type, DEFAULT_SGG_CD);
+                getComplexes(type, DEFAULT_SGG_CD, null, null, DEFAULT_COMPLEX_LIMIT);
+            } catch (RuntimeException e) {
+                log.debug("첫 화면 데우기 건너뜀({}): {}", type, e.getClass().getSimpleName());
+            }
+            try {
+                int[] period = defaultPeriod(type);
+                getMapComplexPins(type, DEFAULT_PIN_WARM_BBOX[0], DEFAULT_PIN_WARM_BBOX[1],
+                        DEFAULT_PIN_WARM_BBOX[2], DEFAULT_PIN_WARM_BBOX[3],
+                        period == null ? null : period[0], period == null ? null : period[1],
+                        DEFAULT_PIN_LIMIT, java.util.List.of(), false);
+            } catch (RuntimeException e) {
+                log.debug("첫 화면 핀 데우기 건너뜀({}): {}", type, e.getClass().getSimpleName());
+            }
+        }
+    }
+
     @EventListener(ApplicationReadyEvent.class)
     public void warmUpRegions() {
         Thread worker = new Thread(() -> {
@@ -691,10 +726,18 @@ public class EstateService {
     private List<Map<String, Object>> cachedSggRows(
             String key, java.util.function.Supplier<List<Map<String, Object>>> loader) {
         CachedRows cached = sggListCache.get(key);
-        if (cached != null && cached.fresh()) {
+        if (cached != null) {
+            // 기한(6시간)이 지나도 가진 값을 바로 주고 뒤에서 다시 읽는다(2026-12-24, 핀과 같은 까닭)
+            if (!cached.fresh()) {
+                refreshLater("rows:" + key, () -> storeSggRows(key, loader.get()));
+            }
             return new ArrayList<>(cached.rows);
         }
-        List<Map<String, Object>> rows = loader.get();
+        return storeSggRows(key, loader.get());
+    }
+
+    private List<Map<String, Object>> storeSggRows(String key, List<Map<String, Object>> loaded) {
+        List<Map<String, Object>> rows = loaded;
         if (rows == null) {
             rows = List.of();
         }
@@ -874,9 +917,18 @@ public class EstateService {
         boolean hasSido = sidoCd != null && !sidoCd.isBlank();
         String cacheKey = type + ":sgg:" + (hasSido ? sidoCd : "ALL") + ":" + fromYm + "-" + toYm;
         CachedJson cached = mapJsonCache.get(cacheKey);
-        if (cached != null && cached.fresh()) {
+        if (cached != null) {
+            // 기한이 지나도 가진 값을 주고 뒤에서 다시 만든다(2026-12-24, 핀과 같은 까닭)
+            if (!cached.fresh()) {
+                refreshLater("map:" + cacheKey, () -> loadMapRegionsSgg(type, sidoCd, fromYm, toYm, cacheKey));
+            }
             return cached.json;
         }
+        return loadMapRegionsSgg(type, sidoCd, fromYm, toYm, cacheKey);
+    }
+
+    private String loadMapRegionsSgg(String type, String sidoCd, Integer fromYm, Integer toYm, String cacheKey) {
+        boolean hasSido = sidoCd != null && !sidoCd.isBlank();
         double tolerance = hasSido ? TOLERANCE_SGG_SIDO : TOLERANCE_SGG_ALL;
         List<Map<String, Object>> boundaries = boundaryCache.computeIfAbsent(
                 "sgg:" + (hasSido ? sidoCd : "ALL"),
@@ -893,9 +945,16 @@ public class EstateService {
         String type = normType(propertyType);
         String cacheKey = type + ":emd:" + sggCd + ":" + fromYm + "-" + toYm;
         CachedJson cached = mapJsonCache.get(cacheKey);
-        if (cached != null && cached.fresh()) {
+        if (cached != null) {
+            if (!cached.fresh()) {
+                refreshLater("map:" + cacheKey, () -> loadMapRegionsEmd(type, sggCd, fromYm, toYm, cacheKey));
+            }
             return cached.json;
         }
+        return loadMapRegionsEmd(type, sggCd, fromYm, toYm, cacheKey);
+    }
+
+    private String loadMapRegionsEmd(String type, String sggCd, Integer fromYm, Integer toYm, String cacheKey) {
         List<Map<String, Object>> boundaries = boundaryCache.computeIfAbsent(
                 "emd:" + sggCd, key -> mapper().selectBoundaryEmd(sggCd, TOLERANCE_EMD));
         List<Map<String, Object>> stats = mapper().selectRegionStatsEmd(type, sggCd, fromYm, toYm);
@@ -918,13 +977,54 @@ public class EstateService {
      */
     private final Map<String, long[]> complexProgressByType = new ConcurrentHashMap<>();
     private final Map<String, Long> complexProgressAtByType = new ConcurrentHashMap<>();
-    private static final long PROGRESS_TTL_MS = 60_000L;
+    /**
+     * 10분(2026-12-24, 종전 1분). 이 값을 세는 질의는 단지 표를 처음부터 끝까지 읽는다 — 연립 · 다세대
+     * 26만 줄(350MB)은 DB 가 식어 있으면 <b>3.7초</b>였다(실측). 1분마다 요청 자리에서 다시 셌으니,
+     * 잠시 쉬었다가 빌라 탭을 누른 사람이 그 시간을 기다렸다. 이제 기한이 지나도 가진 값을 주고 뒤에서 센다.
+     */
+    private static final long PROGRESS_TTL_MS = 10L * 60 * 1000;
 
     private final java.util.Map<String, CachedJson> pinJsonCache =
             new java.util.concurrent.ConcurrentHashMap<>();
 
     /** 핀 캐시 수명. 기간이 키에 들어가므로 짧게 둬도 같은 화면을 오가는 동안은 맞는다. */
     private static final long PIN_JSON_TTL_MS = 10L * 60 * 1000;
+
+    /** 기한이 지난 핀을 그래도 내주는 한계(그 사이에는 뒤에서 다시 읽는다). 넘으면 그 자리에서 읽는다. */
+    private static final long PIN_JSON_STALE_MAX_MS = 6L * 60 * 60 * 1000;
+
+    /**
+     * 기한이 지난 캐시를 뒤에서 다시 채우는 일꾼(2026-12-24). 두 개만 둔다 — 운영 DB 와 같은 인스턴스라
+     * 뒤에서 몰아 읽으면 앞에서 기다리는 사람이 느려진다. 같은 키는 한 번만 돈다.
+     */
+    private final java.util.concurrent.ExecutorService cacheRefreshExecutor =
+            java.util.concurrent.Executors.newFixedThreadPool(2, runnable -> {
+                Thread thread = new Thread(runnable, "estate-cache-refresh");
+                thread.setDaemon(true);
+                return thread;
+            });
+
+    private final java.util.Set<String> refreshingKeys = ConcurrentHashMap.newKeySet();
+
+    /** {@code key} 가 이미 도는 중이면 건너뛴다. 실패는 로그만 남긴다(가진 값을 계속 준다). */
+    private void refreshLater(String key, Runnable task) {
+        if (!refreshingKeys.add(key)) {
+            return;
+        }
+        try {
+            cacheRefreshExecutor.execute(() -> {
+                try {
+                    task.run();
+                } catch (RuntimeException e) {
+                    log.info("캐시 뒤 새로 고침 실패({}): {}", key, e.getClass().getSimpleName());
+                } finally {
+                    refreshingKeys.remove(key);
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            refreshingKeys.remove(key);
+        }
+    }
 
     /** 핀 캐시 항목 수 상한(응답이 100KB 대라 무한정 담을 수 없다). 넘으면 비우고 다시 쌓는다. */
     private static final int PIN_JSON_CACHE_MAX = 300;
@@ -1291,11 +1391,35 @@ public class EstateService {
                 ? type + ":k:" + marked.hashCode() + ":" + fromYm + "-" + toYm
                 : type + ":" + Math.round(minX) + "," + Math.round(minY) + "," + Math.round(maxX) + ","
                         + Math.round(maxY) + ":" + fromYm + "-" + toYm + ":" + capped;
-        CachedJson cachedPins = pinJsonCache.get(cacheKey);
-        if (cachedPins != null && cachedPins.fresh(PIN_JSON_TTL_MS)) {
-            return cachedPins.json;
+        String served = servePinCache(cacheKey,
+                () -> loadTypePins(type, cacheKey, minX, minY, maxX, maxY, fromYm, toYm, capped, marked, onlyKeys));
+        if (served != null) {
+            return served;
         }
+        return loadTypePins(type, cacheKey, minX, minY, maxX, maxY, fromYm, toYm, capped, marked, onlyKeys);
+    }
 
+    /**
+     * 핀 캐시에서 꺼낸다. <b>기한(10분)이 지났어도 6시간 안이면 가진 값을 바로 주고</b> 뒤에서 다시 읽는다
+     * (2026-12-24 사용자 지적: "탭 최초 변경시에 너무 느린거같아"). 종전에는 10분이 지나면 다음 사람이
+     * 그 자리에서 다시 읽어 빌라는 9초를 기다렸다. 거래는 하루 한 번 들어와 10분 · 몇 시간 묵은 값도 같다.
+     *
+     * @return 가진 값이 없거나 6시간이 넘었으면 null(그때만 부른 쪽이 직접 읽는다)
+     */
+    private String servePinCache(String cacheKey, Runnable reload) {
+        CachedJson cachedPins = pinJsonCache.get(cacheKey);
+        if (cachedPins == null || !cachedPins.fresh(PIN_JSON_STALE_MAX_MS)) {
+            return null;
+        }
+        if (!cachedPins.fresh(PIN_JSON_TTL_MS)) {
+            refreshLater("pin:" + cacheKey, reload);
+        }
+        return cachedPins.json;
+    }
+
+    private String loadTypePins(
+            String type, String cacheKey, double minX, double minY, double maxX, double maxY,
+            Integer fromYm, Integer toYm, int capped, java.util.List<String> marked, boolean onlyKeys) {
         long[] progress = complexProgressCached(type);
         long total = progress[0];
         long geocoded = progress[1];
@@ -1341,11 +1465,17 @@ public class EstateService {
                 ? "villa:k:" + marked.hashCode() + ":" + fromYm + "-" + toYm
                 : "villa:" + Math.round(minX) + "," + Math.round(minY) + "," + Math.round(maxX) + ","
                         + Math.round(maxY) + ":" + fromYm + "-" + toYm + ":" + capped;
-        CachedJson cachedPins = pinJsonCache.get(cacheKey);
-        if (cachedPins != null && cachedPins.fresh(PIN_JSON_TTL_MS)) {
-            return cachedPins.json;
+        String served = servePinCache(cacheKey,
+                () -> loadVillaPins(cacheKey, minX, minY, maxX, maxY, fromYm, toYm, capped, marked, onlyKeys));
+        if (served != null) {
+            return served;
         }
+        return loadVillaPins(cacheKey, minX, minY, maxX, maxY, fromYm, toYm, capped, marked, onlyKeys);
+    }
 
+    private String loadVillaPins(
+            String cacheKey, double minX, double minY, double maxX, double maxY, Integer fromYm, Integer toYm,
+            int capped, java.util.List<String> marked, boolean onlyKeys) {
         List<String> rhKeys = new ArrayList<>();
         List<String> shKeys = new ArrayList<>();
         for (String k : marked) {
@@ -1462,14 +1592,24 @@ public class EstateService {
         return new java.util.ArrayList<>(set);
     }
 
-    /** 좌표 진행률. 1분 안에 다시 물으면 들고 있던 값을 준다. */
+    /**
+     * 좌표 진행률. 10분 안이면 들고 있던 값을, 그 뒤에도 들고 있던 값을 주고 뒤에서 다시 센다.
+     * <b>처음 한 번만</b> 그 자리에서 센다 — 0 으로 넘겨짚으면 "좌표 없음" 으로 보고 핀을 하나도 내지 않는다.
+     */
     private long[] complexProgressCached(String propertyType) {
         String type = normType(propertyType);
         long[] cached = complexProgressByType.get(type);
         long at = complexProgressAtByType.getOrDefault(type, 0L);
-        if (cached != null && System.currentTimeMillis() - at < PROGRESS_TTL_MS) {
+        if (cached != null) {
+            if (System.currentTimeMillis() - at >= PROGRESS_TTL_MS) {
+                refreshLater("progress:" + type, () -> loadComplexProgress(type, cached));
+            }
             return cached;
         }
+        return loadComplexProgress(type, null);
+    }
+
+    private long[] loadComplexProgress(String type, long[] cached) {
         long[] fresh = cached == null ? new long[] {0, 0} : cached;
         try {
             Map<String, Object> progress = mapper().selectComplexGeocodeStats(type);
@@ -1478,6 +1618,9 @@ public class EstateService {
             }
         } catch (RuntimeException e) {
             log.info("좌표 진행률을 읽지 못했다({}): {}", type, e.getClass().getSimpleName());
+            if (cached == null) {
+                return fresh;   // 담지 않는다 — 0 을 10분 들고 있으면 그동안 핀이 하나도 안 나온다
+            }
         }
         complexProgressByType.put(type, fresh);
         complexProgressAtByType.put(type, System.currentTimeMillis());
