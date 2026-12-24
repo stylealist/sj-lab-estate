@@ -1085,7 +1085,8 @@ public class EstateService {
             Map.entry("cctv_info", "CCTV"),
             Map.entry("daycare", "어린이집"),
             Map.entry("library", "도서관"),
-            Map.entry("market", "전통시장"));
+            Map.entry("market", "전통시장"),
+            Map.entry("mart", "대형마트·백화점"));
 
     /** 직선거리(m) → 도보 분. 부동산에서 쓰는 <b>분당 80m</b> 기준이고 최소 1분이다. */
     private static Integer walkMinutes(Object distanceMeters) {
@@ -1099,7 +1100,7 @@ public class EstateService {
     private static final List<String> FACILITY_KINDS = List.of(
             "convenience_store", "bus_stop_info", "pharmacy",
             "hospital", "government_office", "cctv_info", "school", "park",
-            "daycare", "library", "market");
+            "daycare", "library", "market", "mart");
 
     /**
      * <b>나중에 생긴 표라 종류마다 따로 보는 것들</b> → 표 이름.
@@ -1116,7 +1117,8 @@ public class EstateService {
             "park", "map.park",
             "daycare", "map.daycare",
             "library", "map.library",
-            "market", "map.market");
+            "market", "map.market",
+            "mart", "map.mart");
 
     /**
      * 종류별 "표가 있고 · 읽을 수 있고 · <b>안이 비어 있지 않나</b>".

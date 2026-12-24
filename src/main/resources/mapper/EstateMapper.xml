@@ -714,6 +714,7 @@
             <when test="kind == 'daycare'">select 'y' from map.daycare limit 1</when>
             <when test="kind == 'library'">select 'y' from map.library limit 1</when>
             <when test="kind == 'market'">select 'y' from map.market limit 1</when>
+            <when test="kind == 'mart'">select 'y' from map.mart limit 1</when>
             <otherwise>select null::text where false</otherwise>
         </choose>
     </select>
@@ -1027,6 +1028,35 @@
                            ) p on p.tid = x.ctid
                     )
                 </when>
+                <!-- 대규모·준대규모점포(대형마트·백화점·복합쇼핑몰·SSM, 2026-12-24) -->
+                <when test="k == 'mart'">
+(
+                    select 'mart' as kind, x.bplc_nm as name,
+                           json_build_object('점포명', x.bplc_nm,
+                                             '구분', coalesce(nullif(nullif(x.bzstat_se_nm, ''), '구분없음'), x.stor_se_nm),
+                                             '규모', x.stor_se_nm,
+                                             '면적', case when nullif(x.lctn_area, 0) is null then null
+                                                        else round(x.lctn_area::numeric)::text || '㎡' end,
+                                             '영업상태', coalesce(nullif(x.dtl_sals_stts_nm, ''), x.sals_stts_nm),
+                                             '주소', coalesce(nullif(x.rdnmadr, ''), x.lnmadr),
+                                             '전화번호', x.phone_number) as info,
+                           ST_X(ST_Transform(x.geom, 4326)) as lon,
+                           ST_Y(ST_Transform(x.geom, 4326)) as lat,
+                           null::text as stream
+                      from map.mart x
+                      join (
+                             select r.tid from (
+                               select x2.ctid as tid,
+                                      row_number() over (
+                                          partition by floor((ST_X(x2.geom) - b.min_x) / b.cell_w),
+                                                       floor((ST_Y(x2.geom) - b.min_y) / b.cell_h)) as rn
+                                 from map.mart x2, bounds b
+                                where x2.geom &amp;&amp; b.box
+                                  and coalesce(x2.sals_stts_cd, '01') = '01'
+                             ) r order by r.rn limit #{perKind}
+                           ) p on p.tid = x.ctid
+                    )
+                </when>
                 <when test="k == 'cctv_info'">
 (
                     select 'cctv_info' as kind, x.cctv_name as name,
@@ -1194,6 +1224,15 @@
             on x.geom &amp;&amp; b.box
            and ST_DWithin(ST_Transform(x.geom, 4326)::geography, b.g, #{radius})
         </if>
+        <if test="optional.contains('mart')">
+        union all
+        select 'mart', count(*),
+               round(min(ST_Distance(ST_Transform(x.geom, 4326)::geography, b.g)))::int
+          from b join map.mart x
+            on x.geom &amp;&amp; b.box
+           and coalesce(x.sals_stts_cd, '01') = '01'
+           and ST_DWithin(ST_Transform(x.geom, 4326)::geography, b.g, #{radius})
+        </if>
     </select>
 
     <!--
@@ -1291,6 +1330,17 @@
                 round(ST_Distance(ST_Transform(x.geom, 4326)::geography, <include refid="nearestOrigin"/>))::int as distance_m
            from map.market x
           where <include refid="nearestPoint"/> is not null
+          order by <![CDATA[ x.geom <-> ]]> <include refid="nearestPoint"/>
+          limit 1)
+        union all
+        </if>
+        <if test="optional.contains('mart')">
+        (select 'mart' as kind, x.bplc_nm as name,
+                round(ST_Distance(ST_Transform(x.geom, 4326)::geography, <include refid="nearestOrigin"/>))::int as distance_m
+           from map.mart x
+          where coalesce(x.sals_stts_cd, '01') = '01'
+            and x.geom is not null
+            and <include refid="nearestPoint"/> is not null
           order by <![CDATA[ x.geom <-> ]]> <include refid="nearestPoint"/>
           limit 1)
         union all
