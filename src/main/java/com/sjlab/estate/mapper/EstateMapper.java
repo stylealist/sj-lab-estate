@@ -203,6 +203,16 @@ public interface EstateMapper {
             @Param("kinds") List<String> kinds,
             @Param("perKind") int perKind);
 
+    /**
+     * 단지 기본 정보(K-apt) — 세대수 · 동수 · 주차 · 난방 · 시공사(2026-12-28).
+     * 한 실거래 단지에 K-apt 단지가 둘 이상 붙으면 세대수 · 동수 · 주차는 더하고 나머지는 큰 단지 것을 쓴다.
+     * 붙은 것이 없으면 null.
+     */
+    Map<String, Object> selectComplexKapt(@Param("aptSeq") String aptSeq);
+
+    /** K-apt 표에 실거래 단지와 맞춘 행이 하나라도 있는지. 없으면 단지 정보 칸을 켜지 않는다. */
+    String existsKaptRow();
+
     /** 단지 한 곳의 좌표(WGS84). 지오코딩 전이면 null. 단지까지 길찾기의 도착점이다. */
     Map<String, Object> selectComplexPoint(
             @Param("type") String type,

@@ -1053,6 +1053,32 @@ public class EstateService {
         return Boolean.TRUE.equals(complexTableExistsByType.get(type));
     }
 
+    /**
+     * 단지 기본 정보(K-apt) 표를 읽을 수 있고 맞춘 행이 있는지(2026-12-28). 표 생성 · 수집 · 맞추기는 사람이
+     * 돌리므로 <b>없는 것이 정상 상태</b>다. 다른 선택 기능과 같이 한 번 있다고 확인하면 뒤집지 않고,
+     * 없으면 60초마다 다시 본다 — 수집이 끝나면 재기동 없이 켜진다.
+     */
+    private volatile boolean kaptExists = false;
+    private volatile long kaptCheckedAt = 0L;
+
+    private boolean kaptReady() {
+        if (kaptExists) {
+            return true;
+        }
+        long now = System.currentTimeMillis();
+        if (now - kaptCheckedAt > 60_000L) {
+            try {
+                // 순서가 중요하다 — 표가 없는데 행을 물으면 오류다
+                kaptExists = mapper().existsKindGrant("estate.apt_kapt") != null
+                        && mapper().existsKaptRow() != null;
+            } catch (RuntimeException e) {
+                log.info("단지 기본 정보 표 확인 실패: {}", e.getClass().getSimpleName());
+            }
+            kaptCheckedAt = now;
+        }
+        return kaptExists;
+    }
+
     private final Map<String, Boolean> boundaryColumnExistsByType = new ConcurrentHashMap<>();
     private final Map<String, Long> boundaryColumnCheckedAtByType = new ConcurrentHashMap<>();
 
@@ -2101,6 +2127,18 @@ public class EstateService {
         }
         result.put("lon", lon);
         result.put("lat", lat);
+        // 단지 기본 정보(K-apt, 2026-12-28) — 아파트만. 표가 없거나 비었거나 못 맞춘 단지는 null(화면이 그 칸을 숨긴다)
+        Map<String, Object> kapt = null;
+        boolean kaptReady = "apt".equals(type) && kaptReady();
+        if (kaptReady) {
+            try {
+                kapt = mapper.selectComplexKapt(aptSeq);
+            } catch (RuntimeException e) {
+                log.warn("단지 기본 정보 조회 실패({}): {}", aptSeq, e.getClass().getSimpleName());
+            }
+        }
+        result.put("kapt_ready", kaptReady);
+        result.put("kapt", kapt);
         result.put(
                 "areas",
                 tradeAvailable

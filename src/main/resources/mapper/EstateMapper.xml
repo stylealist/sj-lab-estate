@@ -1420,6 +1420,63 @@
       수십 KB 라, 화면에 보이는 단지 300개를 통째로 보내면 핀 응답이 수 MB 가 된다.
       좌표는 6자리로 줄인다(1m 안쪽, 화면에서 차이 없음).
     -->
+    <!--
+      단지 기본 정보(K-apt, 2026-12-28). estate.apt_kapt 는 수집기가 실거래 단지에 맞춰 apt_seq 를 적어 둔다.
+      한 실거래 단지에 K-apt 단지가 둘 이상 붙을 수 있어(같은 지번의 1 · 2단지가 실거래에서 한 키) 세대수 ·
+      동수 · 주차 · 승강기는 더하고, 글로 된 칸은 세대수가 가장 많은 단지 것을 쓴다.
+      주차는 지상 · 지하 중 하나라도 있을 때만 합을 내고, 세대당 대수는 DB 가 낸다(화면 두 곳이 식을 따로 쓰지 않게).
+      apt_seq 부분 인덱스(ix_apt_kapt_apt_seq)를 탄다.
+    -->
+    <select id="selectComplexKapt" resultType="map">
+        with k as (
+            select * from estate.apt_kapt
+             where apt_seq = #{aptSeq} and basis_status = 'OK'
+        ), agg as (
+            select count(*)::int                                          as kapt_count,
+                   string_agg(kapt_name, ' · ' order by households desc nulls last) as kapt_name,
+                   sum(households)::int                                   as households,
+                   sum(dong_cnt)::int                                     as dong_cnt,
+                   max(top_floor)                                         as top_floor,
+                   min(use_date)                                          as use_date,
+                   (array_agg(heat_type order by households desc nulls last))[1] as heat_type,
+                   (array_agg(hall_type order by households desc nulls last))[1] as hall_type,
+                   (array_agg(sale_type order by households desc nulls last))[1] as sale_type,
+                   (array_agg(mgr_type  order by households desc nulls last))[1] as mgr_type,
+                   (array_agg(apt_type  order by households desc nulls last))[1] as apt_type,
+                   (array_agg(builder   order by households desc nulls last))[1] as builder,
+                   (array_agg(structure order by households desc nulls last))[1] as structure,
+                   sum(coalesce(parking_ground, 0) + coalesce(parking_under, 0))
+                       filter (where parking_ground is not null or parking_under is not null)::int as parking_total,
+                   -- 세대당 주차는 주차 정보가 있는 단지의 세대로만 나눈다(한 곳만 있으면 전체 세대로 나눠 낮게 나온다)
+                   sum(households) filter (where parking_ground is not null or parking_under is not null) as parking_households,
+                   sum(parking_under)::int                                as parking_under,
+                   sum(elevator_cnt)::int                                 as elevator_cnt,
+                   sum(cctv_cnt)::int                                     as cctv_cnt,
+                   sum(coalesce(ev_charger_ground, 0) + coalesce(ev_charger_under, 0))
+                       filter (where ev_charger_ground is not null or ev_charger_under is not null)::int as ev_charger_cnt,
+                   sum(hh_60)::int  as hh_60,
+                   sum(hh_85)::int  as hh_85,
+                   sum(hh_135)::int as hh_135,
+                   sum(hh_136)::int as hh_136,
+                   (array_agg(subway_line    order by households desc nulls last))[1] as subway_line,
+                   (array_agg(subway_station order by households desc nulls last))[1] as subway_station,
+                   (array_agg(subway_walk    order by households desc nulls last))[1] as subway_walk,
+                   (array_agg(bus_walk       order by households desc nulls last))[1] as bus_walk,
+                   bool_or(detail_status = 'OK')                         as detail_ready,
+                   to_char(max(basis_at), 'YYYY-MM-DD')                  as fetched_at
+              from k
+        )
+        select agg.*,
+               case when parking_households > 0 and parking_total is not null
+                    then round(parking_total::numeric / parking_households, 2) end as parking_per_household
+          from agg
+         where kapt_count > 0
+    </select>
+
+    <select id="existsKaptRow" resultType="string">
+        select 'y' where exists (select 1 from estate.apt_kapt where apt_seq is not null and basis_status = 'OK')
+    </select>
+
     <!-- 단지 좌표 — (sgg_cd, apt_seq/offi_seq/rh_seq) 로 한 행. 단지까지 길찾기의 도착점(2026-12-16) -->
     <select id="selectComplexPoint" resultType="map">
         <choose>
