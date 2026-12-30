@@ -2479,6 +2479,26 @@ public class MemberService {
         return rows.get(0);
     }
 
+    /**
+     * 공유 링크가 보여 줄 <b>사진</b> 하나(2026-12-30, {@code ReportShareService}).
+     *
+     * <p>{@link #readReviewFile} 과 같은 조건(주인 · 단지 · 번호)에 <b>사진 종류</b>를 더한다 —
+     * 보고서에는 동영상을 싣지 않으므로 링크로 동영상을 받아 갈 길도 두지 않는다.
+     */
+    public Map<String, Object> readReviewPhoto(String username, String aptSeq, long fileId) {
+        requireReviewFile();
+        List<Map<String, Object>> rows = jdbc().queryForList(
+                "select file_name, mime_type, file_size, content"
+                        + "  from member.estate_review_file"
+                        + " where file_id = ? and username = ? and apt_seq = ? and use_yn = 'y'"
+                        + "   and kind = 'PHOTO'",
+                fileId, username, aptSeq);
+        if (rows.isEmpty()) {
+            throw new EstateController.NotFoundException("NO_FILE", "사진을 찾을 수 없습니다.");
+        }
+        return rows.get(0);
+    }
+
     /** 첨부 한 줄 설명. 사진이 여러 장 쌓이면 "이게 어디였지" 가 되어 한 줄이 필요하다. */
     private static final int CAPTION_MAX = 200;
 

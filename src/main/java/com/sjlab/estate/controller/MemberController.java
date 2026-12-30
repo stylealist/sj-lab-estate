@@ -2,6 +2,7 @@ package com.sjlab.estate.controller;
 
 import com.sjlab.estate.auth.AuthClient;
 import com.sjlab.estate.service.MemberService;
+import com.sjlab.estate.service.ReportShareService;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
@@ -40,16 +41,25 @@ public class MemberController {
 
     private final MemberService memberService;
     private final AuthClient authClient;
+    private final ReportShareService shareService;
 
-    public MemberController(MemberService memberService, AuthClient authClient) {
+    public MemberController(
+            MemberService memberService, AuthClient authClient, ReportShareService shareService) {
         this.memberService = memberService;
         this.authClient = authClient;
+        this.shareService = shareService;
     }
 
     /** 회원 기능을 쓸 수 있는 상태인지. 로그인 없이 부를 수 있다. */
     @GetMapping("/status")
     public Map<String, Object> status() {
-        return memberService.status();
+        Map<String, Object> result = new java.util.LinkedHashMap<>(memberService.status());
+        /*
+          보고서 공유(2026-12-30, `db/estate/estate_member_report_share.sql`). 표가 또 하나라 따로 알린다 —
+          없으면 화면이 "링크로 공유" 버튼과 공유 탭만 숨긴다.
+        */
+        result.put("share_ready", Boolean.TRUE.equals(result.get("ready")) && shareService.ready());
+        return result;
     }
 
     /** 내 정보 — 계정과 담아 둔 것들의 개수, 새 거래가 있는 단지 수. */

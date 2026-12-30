@@ -511,6 +511,8 @@ name, info, lon, lat}]}`.
 | `GET /member/plans?status=&from=` · `POST /member/plans/{aptSeq}` | 임장 계획 목록 · 쓰기(같은 날이면 덮어씀). 본문 `notify_kakao` 는 임장 날 알림 |
 | `PUT /member/plans/{planId}/status` · `DELETE /member/plans/{planId}` | 다녀옴·취소·되돌림 · 지우기 |
 | `PUT /member/plans/{planId}/notify` | 임장 날 카카오톡 알림만 켜기·끄기(갈 예정만, 다시 켜면 보낸 기록을 비움) |
+| `POST`·`GET /member/shares`, `DELETE /member/shares/{shareId}` | 임장 보고서 공유 링크 만들기 · 내 링크 목록 · 끄기(2026-12-30, 아래 "임장 보고서 링크 공유") |
+| `GET /share/{token}` · `GET /share/{token}/files/{aptSeq}/{fileId}` | 링크로 받은 사람이 보는 보고서 · 사진. **로그인 없이** 열린다 |
 | `GET /member/route/status` · `POST /member/route` · `GET /member/route/places` · `GET /member/route/address` | 임장 동선 · 길찾기의 실제 길(걷기 · 차), 장소 찾기, 지도에서 고른 점의 이름(TMAP 중계). 아래 "임장 동선 길찾기" |
 | `POST /member/route/transit` | 길찾기의 대중교통(공공데이터포털 서울 환승경로 중계, 수도권). 아래 "대중교통 길찾기" |
 
@@ -1098,6 +1100,18 @@ POST https://kauth.kakao.com/oauth/token
   그대로 씁니다(두 번 인코딩하면 거절됩니다). **키는 로그에 찍지 않습니다.**
 - **공개 API 에는 열지 않습니다.** 하루 한도를 쓰는 기능이라 로그인한 사람만 부릅니다(걷기 · 차와 같습니다).
 
+## 임장 보고서 링크 공유(`ReportShareService` · `ShareController`, 2026-12-30)
+
+사용자 요청: "보고서 같이보기 해줘". 정한 것: **링크가 있는 누구나(로그인 없이)** 보고, 사진 · 본 매물(중개사 이름 · 연락처 포함) · 메모까지 모두 담고, **주인이 끌 때까지** 열어 둔다.
+
+- 표는 `member.estate_report_share`(`sj-lab/db/estate/estate_member_report_share.sql`, 2026-12-30 실행 확인). 칸은 링크 값 · 주인 · 제목 · 담은 단지(`items`, jsonb 1~4개) · 열어 본 횟수 · 마지막 열람 · 끈 시각이다. 표가 없거나 권한이 없으면 `GET /member/status` 의 `share_ready` 가 false 이고 화면이 버튼과 탭을 숨긴다(60초마다 다시 본다).
+- **기록은 복사해 두지 않는다.** 링크를 열 때마다 주인의 지금 임장 기록 · 사진 목록 · 메모를 읽는다(`MemberService.getReview` · `getNote`). 주인이 기록을 고치면 받은 사람도 고친 것을 보고, 기록을 지우면 그 단지는 "아직 남긴 기록이 없습니다" 로 보인다. `items` 에 담는 것은 머리말에 쓸 단지 이름 · 주소 · 준공 연도뿐이다(화면이 보낸 값을 길이를 잘라 담는다).
+- **링크 값이 곧 열쇠다.** 24바이트 난수를 base64url 로 적은 32자(`SecureRandom`)이고 `^[A-Za-z0-9_-]{32}$` 가 아니면 DB 를 읽지 않고 404 `NO_SHARE` 다. 끈 링크는 404 `SHARE_REVOKED` 이고 **다시 켜지 않는다**(다시 나누려면 새 링크). 열려 있는 링크는 한 사람 50개까지다.
+- **받는 사람 응답에 주인 아이디를 싣지 않는다.** `{title, shared_at, parts:[{complex, review, photos:[{file_id, caption}], video_count, note}]}` 이다. 응답은 `Cache-Control: no-store`.
+- **사진은 그 링크에 담긴 단지 것만 내준다.** `aptSeq` 가 `items` 에 없으면 404 이고, 사진(`kind='PHOTO'`)만 내준다(`MemberService.readReviewPhoto`). 동영상은 개수만 알린다(받는 사람 화면이 통째로 받아야 해서 뺐다).
+- 화면 쪽 주소는 `share.html#t=<링크 값>` 이다(`#` 뒤는 서버 기록에 남지 않는다). 받는 사람 화면은 `sj-lab-estate-web` 의 `src/share.js` 다.
+- **공개 API 에는 열지 않는다**(한 사람의 개인 기록, `sj-lab/scripts/check-feature-sync.py` 의 `PUBLIC_API_EXCLUDED`). 관리자 회원 현황에는 열린 링크 수 · 열람 수만 간다(링크 값은 읽지 않는다).
+- 시험: `ReportShareInputTest`(담을 단지 거르기 · 제목 자르기). 로컬에서 체험용 계정으로 만들기 → 로그인 없이 열기 → 사진 → 공유하지 않은 단지 사진 404 → 끄기 → `SHARE_REVOKED` 까지 확인했다.
 ## 현재 범위와 남은 작업
 
 - 운영 배포 전입니다 — Helm 차트(`sj-lab-k8s-manifests`)와 Jenkins 잡, 운영 DB 접속 Secret 이 필요합니다.
